@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from timeplus_connect.driver.exceptions import DatabaseError, OperationalError
@@ -277,6 +278,16 @@ def test_an_import_that_was_stopped_for_a_while_changes_nothing_more(w, target, 
         w.imported(out, replace=True)
     assert seen and seen[0] == seen[1] and _all(w) == before    # no sign of life any more
     assert not staging._runs(w.client, target) and not _streams(w, target)
+
+
+@pytest.mark.parametrize("later", [(0, 0), (100, 0), (0, 100)])
+def test_either_clock_shows_that_an_import_was_stopped(monkeypatch, later):
+    """One stands still while a laptop sleeps, the other can be set."""
+    now = [1000, 5000]
+    monkeypatch.setattr(staging, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]))
+    run = staging.ImportRun(None, "")
+    now[:] = [a + b for a, b in zip(now, later)]
+    assert run._silent() is any(later)
 
 
 def test_an_import_whose_record_is_gone_changes_nothing_more(w, target):  # noqa: F811
