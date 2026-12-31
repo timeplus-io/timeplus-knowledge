@@ -100,7 +100,7 @@ export the matching env var — whichever suits your deployment. Secrets are
 | `TPK_TRANSFER_DIR` | `[server].transfer_dir` | system temp dir | Scratch space for corpus export/import through the UI (#102) |
 | `TPK_IMPORT_MAX_MB` | `[server].import_max_mb` | `2048` | Upload cap for `POST /api/corpus/import` (`0` = unlimited) |
 | `TPK_SOURCES_MAX_MB` | `[server].sources_max_mb` | `1024` | Limit for the source files in one bundle, unpacked, on export and import (#108) |
-| `TPK_SOURCES_MAX_FILES` | `[server].sources_max_files` | `100000` | Limit for their number |
+| `TPK_SOURCES_MAX_FILES` | `[server].sources_max_files` | `100000` | Limit for their number, and for that of their folders |
 | `TPK_TOOL_TIMEOUT` | `[server].tool_timeout` | `25` | Seconds one knowledge-graph call (chat agent, MCP, Explorer) may take before it ends with a clear error; keep it below your MCP client's own limit (`0` = no limit). Sign-in checks in front of a call have the same limit each, and end with 503 |
 | `TPK_TOOL_WAIT` | `[server].tool_wait` | `60` | Seconds a call may *also* wait while other calls use the shared database connection, before it ends with "busy, try again". An MCP client that gives up earlier than that does so on its own (`0` = waiting counts against `TPK_TOOL_TIMEOUT`) |
 | `TPK_SESSION_TTL` | `[server].session_ttl` | `86400` | Login session lifetime (seconds) |
@@ -601,15 +601,22 @@ corpus** dialog shows the same.
 - **Only public entries, and there is no option for others.** This is decided on
   the server from the registry, and checked again when the bundle is written: if
   an entry stopped being public meanwhile, the export fails and leaves nothing
-  behind. A public entry is also left out when a private entry has the same
-  repository and ref or an overlapping folder.
+  behind. The same if its graph changed or is not complete.
+- **A private entry wins over a public one with the same files.** The files of a
+  public entry stay out, with the reason in the list, when an entry that is not
+  public is at the same commit (under another ref, or as a local clone), has the
+  same repository and ref, an overlapping folder or the same files, or has the
+  same repository at a commit that is not known. When it has only some of the
+  files, because it is at another commit, they go out; the list says so.
 - **For every other entry the bundle holds no source text at all.** Comments and
   docstrings, which the graph keeps as `rationale` nodes, are replaced by
-  "rationale at line N"; summaries and ingest error messages are left out. Names
+  "rationale at line N"; summaries are left out. Names
   of functions, classes and files, paths, lines and relations stay. The same goes
-  for an entry made public after its last ingest, until it is reindexed.
+  for an entry made public after its last ingest, until it is reindexed. Ingest
+  error messages are left out for every entry, since they can quote a file.
 - Text files only, up to 2 MB each, as committed at the commit of the graph:
-  local edits, untracked files, binary files (images) and links are left out.
+  local edits, untracked files, binary files (images) and links are left out, and
+  so are paths more than 32 folders deep.
 - A `tpk` from before this version refuses an archive with source files
   (`archive contains files the manifest does not list:
   ['sources-need-a-newer-tpk.tar']`). For one of those, export with
@@ -618,10 +625,18 @@ corpus** dialog shows the same.
 An import treats the bundle as untrusted: every file is checked before the first
 one is written (no path outside the entry's folder, no links, no names that
 differ only in case, nothing git would read as configuration, and limits for
-size and number), and nothing in it is run. A bundle cannot name a folder on the
+size, depth and the number of files and folders), and nothing in it is run. What
+cannot be checked is that the files are really those of the commit the bundle
+names: import only bundles from someone you trust. A bundle cannot name a folder on the
 server: a local-path entry gets its own folder in the checkout cache, unless this
-deployment already uses that path for that entry. And it cannot make an entry
-public that is private here; delete the entry first to change that.
+deployment already uses that path for that entry. It cannot make an entry
+public that is private here; delete the entry first to change that. And two
+entries cannot use one folder: `rel@a/b` and `rel@a_b` have the same folder name,
+so an import with the second of them is refused.
+
+An import that stops halfway leaves its entries marked "graph not complete" in
+the Manage tab, and so does an ingest. They cannot be exported, and their files
+cannot be fetched, until they are imported again or reindexed.
 
 #### After an import: entries without source files (#106)
 
@@ -643,8 +658,15 @@ To get the files, use **Fetch sources** on the entry in the Manage tab (needs
 
 It checks out the commit the graph was made from, also when the branch has moved
 on, with this deployment's own access: a private repository needs `GITHUB_TOKEN`,
-and without a token that can read it the message says so. The graph is not
-touched and no re-ingest or restart is needed.
+and without a token that can read it the message says so. When `GITHUB_TOKEN` is
+set, it is used for `https://github.com` only, and the git credential helpers of
+the host (a keychain, `gh`) are not used at all. The graph is not touched and no
+re-ingest or restart is needed.
+
+When it is not certain which commit the graph is from (an ingest or import is
+running or stopped halfway, or none was recorded), the fetch ends with a message
+and changes nothing. Checkouts run no git filters, so files kept in Git LFS stay
+small pointer files, for an ingest too.
 
 The files are in `$TPK_CHECKOUT_DIR/<name>/<ref>` (any `/` in `<ref>` becomes
 `_`). `TPK_CHECKOUT_DIR` defaults to `~/.tpk/checkouts`; it must be a persistent

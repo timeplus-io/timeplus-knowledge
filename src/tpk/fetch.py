@@ -1,9 +1,12 @@
 """Fetch GitHub-sourced repos at a pinned ref into the checkout cache.
 
 Auth: if GITHUB_TOKEN is set, git receives it through an in-process
-credential helper (the token never appears in argv or error output);
-otherwise plain https is used (public repos, or a host git credential
-helper such as gh/osxkeychain).
+credential helper (the token never appears in argv or error output), for
+TOKEN_URL and no other host; otherwise plain https is used (public repos, or
+a host git credential helper such as gh/osxkeychain).
+
+A checkout holds the files as they are committed: no filter (Git LFS among
+them) and no hook of this host runs on it.
 """
 
 import os
@@ -20,26 +23,37 @@ class FetchError(RuntimeError):
     pass
 
 
+TOKEN_URL = "https://github.com"
 _HELPER = '!f() { echo "username=x-access-token"; echo "password=$GITHUB_TOKEN"; }; f'
 
 
 def _git(args: list[str], cwd: Path | None = None, env: dict | None = None) -> str:
-    cmd = ["git"]
+    cmd = ["git", "-c", f"core.hooksPath={os.devnull}"]
     if os.environ.get("GITHUB_TOKEN"):
         # The empty value first drops the helpers of the host (Apple's git comes
         # with osxkeychain): one of them could answer in place of the token, and
-        # git would hand the token to all of them to store.
-        cmd += ["-c", "credential.helper=", "-c", f"credential.helper={_HELPER}"]
+        # git would hand the token to all of them to store. git asks per URL,
+        # after a redirect for the new one, so no other host gets the token.
+        cmd += ["-c", "credential.helper=", "-c", f"credential.{TOKEN_URL}.helper={_HELPER}"]
     cmd += args
     proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
                           env={**os.environ, **env} if env else None)
     if proc.returncode != 0:
-        raise FetchError(f"git {args[0]} failed: {proc.stderr[-500:]}")
+        verb = next(a for a in args if not a.startswith("-") and "=" not in a)
+        raise FetchError(f"git {verb} failed: {proc.stderr[-500:]}")
     return proc.stdout
 
 
 def clone_url(github: str) -> str:
     return f"https://github.com/{github}.git"
+
+
+def _no_filters(repo: Path) -> None:
+    """Before the first file is written: `info/attributes` goes before every
+    .gitattributes of the repository, whatever filters the host has set up."""
+    info = repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("* -filter\n")
 
 
 def same_remote(a: str, b: str) -> bool:
@@ -66,29 +80,29 @@ def _explain(cfg: RepoConfig, stderr: str) -> str:
     return stderr.strip()[-500:]
 
 
-def checkout_commit(cfg: RepoConfig, commit: str | None, dest: Path) -> str:
-    """Check out `commit` of cfg.github (cfg.ref when it is None) into the new
-    folder `dest`; returns the commit. Asks for the commit itself, so a branch
-    that has moved on since does not matter. Never prompts for a login."""
+def checkout_commit(cfg: RepoConfig, commit: str, dest: Path) -> None:
+    """Check out `commit` of cfg.github into the new folder `dest`. Asks for the
+    commit itself, so a branch that has moved on since does not matter. Never
+    prompts for a login."""
     env = {"GIT_TERMINAL_PROMPT": "0"}
     try:
         _git(["init", "-q", str(dest)], env=env)
+        _no_filters(dest)
         _git(["remote", "add", "origin", clone_url(cfg.github)], cwd=dest, env=env)
         _git(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60",
-              "fetch", "-q", "--no-tags", "--depth", "1", "origin", "--", commit or cfg.ref], cwd=dest, env=env)
+              "fetch", "-q", "--no-tags", "--depth", "1", "origin", "--", commit], cwd=dest, env=env)
         _git(["checkout", "-q", "--detach", "FETCH_HEAD"], cwd=dest, env=env)
         got = _git(["rev-parse", "HEAD"], cwd=dest, env=env).strip()
     except FetchError as exc:
         low = str(exc).lower()
-        if commit and any(t in low for t in ("not our ref", "unadvertised object", "remote ref",
+        if any(t in low for t in ("not our ref", "unadvertised object", "remote ref",
                                              "not a valid object")):
             raise FetchError(
                 f"commit {commit[:12]}, which the graph was made from, is not in {cfg.github} "
                 "any more. Reindex the entry to get a graph and files that match") from exc
         raise FetchError(_explain(cfg, str(exc))) from exc
-    if commit and got != commit:
+    if got != commit:
         raise FetchError(f"{cfg.github} answered with commit {got[:12]} instead of {commit[:12]}")
-    return got
 
 
 def fetch_github_repo(cfg: RepoConfig) -> Path:
@@ -109,13 +123,20 @@ def fetch_github_repo(cfg: RepoConfig) -> Path:
         # leading-'-' guard above were ever bypassed (e.g. a future caller).
         # The entry may have been pointed at another repository since the clone.
         _git(["remote", "set-url", "origin", clone_url(cfg.github)], cwd=dest)
+        _no_filters(dest)
         _git(["fetch", "--depth", "1", "origin", "--", cfg.ref], cwd=dest)
         _git(["reset", "--hard", "FETCH_HEAD"], cwd=dest)
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    clone = ["clone", "--depth", "1", "--branch", cfg.ref, "--", clone_url(cfg.github)]
+
+    def clone(into: Path) -> None:
+        _git(["clone", "--no-checkout", "--depth", "1", "--branch", cfg.ref, "--",
+              clone_url(cfg.github), str(into)])
+        _no_filters(into)
+        _git(["reset", "-q", "--hard"], cwd=into)
+
     if not dest.is_dir() or not any(dest.iterdir()):
-        _git([*clone, str(dest)])
+        clone(dest)
         return dest
     # Plain files from an imported bundle (#108): git does not clone into a
     # folder with content, so clone beside it and swap.
@@ -123,7 +144,7 @@ def fetch_github_repo(cfg: RepoConfig) -> Path:
 
     new = dest.with_name(f"{dest.name}@new-{uuid.uuid4().hex[:8]}")
     try:
-        _git([*clone, str(new)])
+        clone(new)
         install(new, dest, None)
     finally:
         shutil.rmtree(new, ignore_errors=True)

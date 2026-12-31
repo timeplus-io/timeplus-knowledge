@@ -1,14 +1,16 @@
 """Per-repo ingest: graphify -> parse -> upsert -> stale-delete -> log."""
 
 import subprocess
+import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from tpk import db
-from tpk.config import RepoConfig, entry_key
+from tpk import corpus, db, sources
+from tpk.config import RepoConfig, entry_key, managed_repo_path
 from tpk.fetch import fetch_github_repo
 from tpk.graphify_runner import parse_graph_json, run_graphify
 from tpk.sources import parse_commit
@@ -93,7 +95,6 @@ def ingest_repo(
     run_id = uuid.uuid4().hex[:12]
     run_started_at = datetime.now(timezone.utc)
     key = entry_key(repo_cfg)
-    repo_path = repo_cfg.path
 
     def _report(phase: str, message: str = "", nodes: int = 0, edges: int = 0) -> None:
         if on_progress is not None:
@@ -107,11 +108,22 @@ def ingest_repo(
         _log(client, prefix, IngestResult(key, run_id, 0, 0, "started"), "")
     except Exception as exc:  # noqa: BLE001
         print(f"[tpk] could not log ingest start for {key}: {exc}")
-    error = ""
+    # Files and graph change together: nobody else touches this entry's folder
+    # until the graph's commit is recorded.
+    lock = sources.folder_lock(managed_repo_path(repo_cfg), wait=True) if repo_cfg.github else nullcontext()
+    with lock:
+        return _run_ingest(client, repo_cfg, prefix, out_root, backend, model, token_budget, stream,
+                           _report, run_id, run_started_at)
+
+
+def _run_ingest(client, repo_cfg, prefix, out_root, backend, model, token_budget, stream,
+                _report, run_id, run_started_at) -> IngestResult:
+    key, repo_path, error, before = entry_key(repo_cfg), repo_cfg.path, "", ""
     try:
         if repo_cfg.github:
             _report("fetch")
             repo_path = fetch_github_repo(repo_cfg)
+        before = _git_sha(repo_path)
         _report("extract")
         graph_json = run_graphify(
             repo_path,
@@ -133,7 +145,12 @@ def ingest_repo(
         # `repos` is a set literal of {key, repo_cfg.name}: when a repo carries
         # a ref, this is two distinct values, and the bare-name member cleans
         # up any legacy rows written before entry keys existed.
+        mark_writing(client, prefix, [key], run_id)
         upsert_graph(client, prefix, nodes, edges, run_started_at, repos={key, repo_cfg.name})
+        # A local folder can be switched to another commit during a long run:
+        # then it is not known which one was read.
+        commit = parse_commit(before) if _git_sha(repo_path) == before else None
+        mark_ok(client, prefix, {key: commit}, run_id)
         result = IngestResult(key, run_id, len(nodes), len(edges), "ok")
         _report("done", nodes=len(nodes), edges=len(edges))
     except Exception as exc:  # per-repo isolation: never propagate, never touch prior rows
@@ -145,6 +162,100 @@ def ingest_repo(
         sha = f"{sha} ({repo_cfg.ref})"
     _log(client, prefix, result, sha, error)
     return result
+
+
+# -- which commit the graph is from (#108) ----------------------------------
+#
+# Source files must be those of the commit the graph in use was made from. One
+# rule for everything that writes a graph (ingest, import) and everything that
+# needs the commit (fetch, export, the Manage tab):
+#
+#   `kg_graph_state` says "writing" for an entry, readable by everybody, BEFORE
+#   the first row of its graph changes, and "ok" with the commit after the last.
+#
+# So a reader sees the commit of the graph or that it is not certain, however
+# long a write takes to become readable, and a run that stopped halfway stays
+# "writing" until the next one is complete. An entry without a row was last
+# written by a tpk from before the stream: its ingest log says the commit.
+
+def _states(client, prefix: str = "") -> dict[str, tuple[str, str, str]]:
+    return {key: (status, commit, run_id) for key, status, commit, run_id in client.query(
+        f"SELECT entry_key, status, commit, run_id FROM {db.latest(db.qualified('kg_graph_state', prefix))}"
+    ).result_rows}
+
+
+def _put_states(client, prefix: str, status: str, commits: dict[str, str | None], run_id: str) -> None:
+    now = datetime.now(timezone.utc)
+    client.insert(db.qualified("kg_graph_state", prefix),
+                  [[key, status, commit or "", run_id, now] for key, commit in commits.items()],
+                  column_names=["entry_key", "status", "commit", "run_id", "updated_at"])
+
+
+def mark_writing(client, prefix: str, keys, run_id: str, timeout: float = 60.0) -> None:
+    """Call before the graph of `keys` changes. Returns when it can be read;
+    raises TimeoutError, and the caller must not write, when that fails."""
+    keys = set(keys)
+    if not keys:
+        return
+    _put_states(client, prefix, "writing", dict.fromkeys(keys), run_id)
+    deadline = time.monotonic() + timeout
+    while keys - {k for k, (status, _, run) in _states(client, prefix).items()
+                  if (status, run) == ("writing", run_id)}:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"could not record within {timeout:.0f}s that the graph is about to change; "
+                               "it was not changed")
+        time.sleep(0.1)
+
+
+def mark_ok(client, prefix: str, commits: dict[str, str | None], run_id: str) -> None:
+    """The graphs of these entries are complete, from these commits (None: not
+    known, for example a folder without git)."""
+    if commits:
+        _put_states(client, prefix, "ok", commits, run_id)
+
+
+def forget_state(client, prefix: str, keys) -> None:
+    if keys:
+        db.delete(client, db.qualified("kg_graph_state", prefix), "has(%(keys)s, entry_key)",
+                  {"keys": sorted(keys)}, ("entry_key",))
+
+
+def graph_commits(client, prefix: str = "") -> dict[str, str]:
+    """{entry key: commit of its graph}, only where that is certain."""
+    out = {k: r["commit"] for k, r in graph_runs(client, prefix).items()}
+    for key, (status, commit, _) in _states(client, prefix).items():
+        out[key] = parse_commit(commit) if status == "ok" else None
+    return {k: c for k, c in out.items() if c}
+
+
+def unfinished(client, prefix: str = "") -> set[str]:
+    """Entries whose graph is being written, or was left half-written."""
+    return {k for k, (status, _, _) in _states(client, prefix).items() if status != "ok"}
+
+
+def fetch_entry_sources(client, cfg: RepoConfig, prefix: str = "", wait: float = 20.0) -> sources.FetchResult:
+    """The source files of `cfg` at the commit of its graph. Waits a moment for
+    a run that is just finishing. Raises SourcesError, with nothing changed,
+    when the commit is not certain."""
+    key = entry_key(cfg)
+    entries = corpus.list_entries(client, prefix=prefix)
+    sources.check_fetchable(cfg, entries)
+    deadline = time.monotonic() + wait
+    while (commit := graph_commits(client, prefix).get(key)) is None:
+        if key not in unfinished(client, prefix):
+            # Asked again: "ok" may have become readable between the two.
+            if (commit := graph_commits(client, prefix).get(key)) is not None:
+                break
+            raise sources.SourcesError(
+                f"the graph of {key} does not record which commit it was made from, so the files that "
+                "fit it are not known. Nothing was changed. Reindex the entry")
+        if time.monotonic() >= deadline:
+            raise sources.SourcesError(
+                f"the graph of {key} is being written, or an ingest or import of it stopped halfway, so "
+                "the files that fit it are not certain. Nothing was changed. Try again when the ingest or "
+                "import has finished; if none is running, reindex the entry or import it again")
+        time.sleep(0.2)
+    return sources.fetch_sources(cfg, commit, entries, lambda: graph_commits(client, prefix).get(key))
 
 
 # -- ingest history (#15) ---------------------------------------------------
@@ -214,9 +325,9 @@ def list_runs(client, prefix: str = "", limit: int = 50, entry: str | None = Non
 
 
 def graph_runs(client, prefix: str = "") -> dict[str, dict]:
-    """Per entry key: the last SUCCESSFUL run, i.e. the one the graph is from
-    (a failed run leaves the graph alone). `commit` is None when the log does
-    not record one."""
+    """Per entry key: the last SUCCESSFUL run in the ingest log. `commit` is
+    None when the log does not record one. Rows can be read only a moment after
+    they were written: `graph_commits` says what the graph in use is from."""
     out: dict[str, dict] = {}
     for repo, sha, run_id, nodes, edges, t in client.query(
         f"SELECT repo, arg_max(git_sha, _tp_time), arg_max(run_id, _tp_time),"
@@ -226,10 +337,6 @@ def graph_runs(client, prefix: str = "") -> dict[str, dict]:
         out[repo] = {"commit": parse_commit(sha), "git_sha": sha, "run_id": run_id,
                      "nodes": nodes, "edges": edges, "at": t}
     return out
-
-
-def graph_commits(client, prefix: str = "") -> dict[str, str]:
-    return {k: r["commit"] for k, r in graph_runs(client, prefix).items() if r["commit"]}
 
 
 def latest_status(client, prefix: str = "", now: datetime | None = None) -> dict[str, tuple]:

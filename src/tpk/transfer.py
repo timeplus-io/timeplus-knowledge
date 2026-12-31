@@ -28,6 +28,7 @@ import tarfile
 import time
 import uuid
 import zlib
+from contextlib import ExitStack
 from dataclasses import replace as replace_fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,15 +71,13 @@ _REDACTED = {
     ("kg_nodes", "qualified_name"): f"if({_IS_TEXT}, concat(file_path, '::', kind, '_', id), qualified_name)",
     ("kg_nodes", "summary"): "''",
     ("kg_nodes", "visibility"): "'internal'",
-    ("kg_ingest_log", "error"): "if(error = '', '', 'not exported: the entry is not public')",
+    # Of no entry: a log row does not say if its entry was public at the time.
+    ("kg_ingest_log", "error"): "if(error = '', '', 'not exported')",
 }
 # A row is public when its entry is marked public NOW and, for a node, was when
 # it was ingested: a node of an entry that was made public later was made from
 # what was not public yet.
-_PUBLIC_ROW = {
-    "kg_nodes": "(has(%(public)s, repo) AND visibility = 'public')",
-    "kg_ingest_log": "has(%(public)s, repo)",
-}
+_PUBLIC_ROW = {"kg_nodes": "(has(%(public)s, repo) AND visibility = 'public')"}
 
 
 def _export_select(stream: str, columns: list[str], table: str, where: str, public: list[str]) -> str:
@@ -94,7 +93,7 @@ def _select_expr(stream: str, column: str, public: list[str]) -> str:
     if hidden is None:
         return _EXPORT_EXPR.get((stream, column), column)
     # `[]` has no element type for has(); with nothing public every row is hidden.
-    expr = f"if({_PUBLIC_ROW[stream]}, {column}, {hidden})" if public else hidden
+    expr = f"if({_PUBLIC_ROW[stream]}, {column}, {hidden})" if public and stream in _PUBLIC_ROW else hidden
     return f"{expr} AS out_{column}"
 
 
@@ -166,7 +165,8 @@ def _row_count(client, stream: str, prefix: str = "", entries=None) -> int:
 
 
 class ExportChanged(RuntimeError):
-    """An entry stopped being public (or was reindexed) while the export ran."""
+    """An entry stopped being public, or its graph is not complete or changed,
+    while the export ran."""
 
 
 def plan_sources(client, prefix: str = "", entries=None) -> list[sources.SourcePlan]:
@@ -200,7 +200,12 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
     if entries is not None:
         entries = sorted(set(entries))
     registry = corpus.list_entries(client, prefix=prefix)
+    asked = {entry_key(e) for e in registry if entries is None or entry_key(e) in entries}
     commits = ingest.graph_commits(client, prefix)
+    if half := asked & ingest.unfinished(client, prefix):
+        raise ExportChanged(
+            f"the graph of {', '.join(sorted(half))} is not complete: an ingest or import is running, or "
+            "stopped halfway. Try again when it has finished, reindex the entry, or leave it out of the export")
     public = sorted(entry_key(e) for e in registry if e.visibility == "public")
     manifest = {
         "bundle_version": BUNDLE_VERSION,
@@ -208,6 +213,9 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "partial": entries is not None,
         "entries": [],
+        # What each graph is from. The log rows in the bundle cannot say it: the
+        # last one can be read only a moment after the graph is complete.
+        "commits": {k: commits.get(k) for k in sorted(asked)},
         "streams": {},
     }
     for stream in streams:
@@ -234,7 +242,7 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
         manifest["entries"] = [k for k in keys if entries is None or k in entries]
     carried: set[str] = set()
     try:
-        if include_sources and "kg_repos" in streams:
+        if include_sources and {"kg_repos", "kg_nodes"} <= set(streams):
             plans = [p for p in sources.plan_export(registry, commits, entries)
                      if only_sources is None or p.entry_key in only_sources]
             section = sources.pack_sources(plans, out / sources.SOURCES_FILE)
@@ -243,13 +251,16 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
                 manifest["sources"] = section
                 carried = set(section["entries"])
         # The registry may have changed while this ran.
-        now = plan_sources(client, prefix)
+        now = plan_sources(client, prefix, carried)
         still_public = {entry_key(e) for e in corpus.list_entries(client, prefix=prefix)
                         if e.visibility == "public"}
         exported = set(public) if entries is None else set(public) & set(entries)
         gone = exported - still_public
         gone |= {k for k in carried
                  if not any(p.entry_key == k and p.included and p.commit == commits.get(k) for p in now)}
+        after = ingest.graph_commits(client, prefix)
+        gone |= {k for k in asked if after.get(k) != commits.get(k)} | \
+            (asked & ingest.unfinished(client, prefix))
         if gone:
             raise ExportChanged(
                 f"{', '.join(sorted(gone))} changed while the export was running (not public any more, "
@@ -291,9 +302,15 @@ def check_manifest(manifest) -> list[str]:
         listed = manifest.get("entries")
         if listed is not None and not (isinstance(listed, list) and all(isinstance(k, str) for k in listed)):
             raise BadBundle(f"malformed {MANIFEST_NAME}: entries")
+        commits = manifest.get("commits")
+        if commits is not None and not (isinstance(commits, dict) and all(
+                c is None or isinstance(c, str) and sources.parse_commit(c) == c for c in commits.values())):
+            raise BadBundle(f"malformed {MANIFEST_NAME}: commits")
     except (KeyError, TypeError, AttributeError) as exc:
         raise BadBundle(f"malformed {MANIFEST_NAME}: {exc}") from exc
     if sources.section_entries(manifest):
+        if "kg_nodes" not in streams:
+            raise BadBundle("source files without the graph they belong to")
         files.append(sources.SOURCES_FILE)
     if len(set(files)) != len(files):
         raise BadBundle(f"{MANIFEST_NAME} lists a file twice")
@@ -390,7 +407,9 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
 
     The bundle is untrusted. Its registry and ingest log are always staged and
     checked first, and its source files are checked in full and unpacked into
-    new folders, before anything in the target changes. Also rejects a bundle
+    new folders, before anything in the target changes. From there on the
+    entries count as half-written (`ingest.mark_writing`) until all is loaded.
+    Also rejects a bundle
     whose columns aren't all present in the target stream (schema drift between
     the exporting and importing versions)."""
     src = Path(in_dir)
@@ -420,6 +439,8 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
     selected = None if entries is None else sorted(set(entries))
     stage = f"{prefix}imp{uuid.uuid4().hex[:8]}_"
     staged_files: dict[str, Path] = {}
+    run_id = f"import-{uuid.uuid4().hex[:8]}"
+    locks = ExitStack()
     db.ensure_graph_streams(client, stage)
     try:
         for stream, info in streams.items():
@@ -440,18 +461,35 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
         kept_private = sorted(entry_key(c) for c in registry
                               if c.visibility == "public" and entry_key(c) in private_here)
         bundle_runs = ingest.graph_runs(client, stage)
-        here_before = {} if replace and selected is None else ingest.graph_runs(client, prefix)
-        wanted = _check_source_entries(section, registry, bundle_runs, selected)
-        others = [] if replace and selected is None else \
-            [e for e in corpus.list_entries(client, prefix=prefix)
-             if entry_key(e) not in {entry_key(r) for r in registry}]
-        for cfg in wanted:
+        # A bundle from before `commits` has only the log.
+        bundle_commits = manifest.get("commits")
+        if bundle_commits is None:
+            bundle_commits = {k: run["commit"] for k, run in bundle_runs.items()}
+        everything = replace and selected is None
+        here_before = {} if everything else ingest.graph_runs(client, prefix)
+        wanted = _check_source_entries(section, registry, bundle_commits, selected)
+        loaded_keys = {entry_key(c) for c in registry}
+        here = corpus.list_entries(client, prefix=prefix)
+        others = [] if everything else [e for e in here if entry_key(e) not in loaded_keys]
+        # `read_source` and the next ingest or fetch use the folder, whether or
+        # not this bundle brings files for it.
+        own = [c for c in registry if c.github or c.path == managed_repo_path(c)]
+        for cfg in own:
             if other := sources.shares_folder_with(cfg, [*others, *registry]):
-                raise BadBundle(f"{entry_key(cfg)} and {other} would use the same folder on this server")
+                raise BadBundle(f"{entry_key(cfg)} and {other} would use the same folder on this server. "
+                                "Import only one of them, or delete the one that is here first")
+        for cfg in own:
+            locks.enter_context(sources.folder_lock(managed_repo_path(cfg)))
         staged_files = sources.stage_sources(
             src / sources.SOURCES_FILE, section,
             {entry_key(c): managed_repo_path(c) for c in wanted}) if wanted else {}
 
+        changing = set()
+        if streams.keys() & {"kg_nodes", "kg_edges"}:
+            changing = loaded_keys | set(selected or ())
+            if everything:
+                changing |= {entry_key(e) for e in here}
+        ingest.mark_writing(client, prefix, changing, run_id)
         if selected is None:
             _load_streams(client, src, manifest, prefix, replace)
             loaded = {stream: info["rows"] for stream, info in streams.items()}
@@ -464,31 +502,15 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
                 corpus.upsert_entry(client, cfg, prefix=prefix)
             if selected is not None:
                 loaded["kg_repos"] = len(registry)
-    except BaseException:
-        sources.discard(staged_files)
-        raise
+        _record_loaded_runs(client, prefix, registry, bundle_runs, here_before)
+        ingest.mark_ok(client, prefix, {k: bundle_commits.get(k) for k in changing & loaded_keys}, run_id)
+        ingest.forget_state(client, prefix, changing - loaded_keys)
+        done = _install_sources([c for c in registry if entry_key(c) in changing], bundle_commits,
+                                staged_files)
     finally:
+        sources.discard(staged_files)
+        locks.close()
         db.drop_graph_streams(client, stage)
-
-    _record_loaded_runs(client, prefix, registry, bundle_runs, here_before)
-    done, failed = [], []
-    for cfg in registry:
-        key = entry_key(cfg)
-        run = bundle_runs.get(key) or {}
-        try:
-            if key in staged_files:
-                sources.install_bundled(cfg, staged_files.pop(key), run["commit"])
-                done.append(key)
-            elif run:
-                sources.drop_outdated(cfg, run["commit"])
-        except OSError as exc:
-            failed.append(f"{key}: {exc.strerror or exc}")
-    sources.discard(staged_files)
-    if failed:
-        raise SourcesError("the graph was loaded, but source files could not be put in place: "
-                           + "; ".join(failed))
-    _wait_runs(client, prefix, {entry_key(c): bundle_runs[entry_key(c)]["commit"]
-                                for c in registry if entry_key(c) in bundle_runs})
     # Report what was actually copied, not the bundle's totals: a job or CLI
     # run that loaded one entry of a ten-entry bundle should say so.
     out = dict(manifest, loaded_sources=done, kept_private=kept_private)
@@ -498,11 +520,30 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
     return out
 
 
+def _install_sources(registry, commits: dict, staged_files: dict[str, Path]) -> list[str]:
+    """Put the unpacked files in place; the entries that got theirs."""
+    done, failed = [], []
+    for cfg in registry:
+        key = entry_key(cfg)
+        try:
+            if key in staged_files:
+                sources.install_bundled(cfg, staged_files.pop(key), commits[key])
+                done.append(key)
+            else:
+                sources.drop_outdated(cfg, commits.get(key))
+        except OSError as exc:
+            failed.append(f"{key}: {exc.strerror or exc}")
+    if failed:
+        raise SourcesError("the graph was loaded, but source files could not be put in place: "
+                           + "; ".join(failed))
+    return done
+
+
 # Staged and checked on every import, also a whole one.
 _CHECKED_STREAMS = ("kg_repos", "kg_ingest_log")
 
 
-def _check_source_entries(section: dict, registry: list[RepoConfig], runs: dict,
+def _check_source_entries(section: dict, registry: list[RepoConfig], commits: dict,
                           selected) -> list[RepoConfig]:
     """The entries whose files are to be installed. Raises BadBundle when the
     bundle's files do not fit its own graph, or belong to an entry it does not
@@ -517,7 +558,7 @@ def _check_source_entries(section: dict, registry: list[RepoConfig], runs: dict,
             raise BadBundle(f"source files of {key!r}, which is not an entry of the bundle")
         if cfg.visibility != "public":
             raise BadBundle(f"source files of {key!r}, which is not public")
-        if (runs.get(key) or {}).get("commit") != info["commit"]:
+        if commits.get(key) != info["commit"]:
             raise BadBundle(f"source files of {key!r} are not at the commit of its graph")
         if cfg.github or cfg.path == managed_repo_path(cfg):
             wanted.append(cfg)      # else: this deployment reads its own local folder
@@ -537,19 +578,6 @@ def _record_loaded_runs(client, prefix: str, registry, bundle_runs: dict, before
                           [[key, f"import-{uuid.uuid4().hex[:8]}", new["nodes"], new["edges"],
                             new["git_sha"], "ok"]],
                           column_names=["repo", "run_id", "nodes", "edges", "git_sha", "status"])
-
-
-def _wait_runs(client, prefix: str, want: dict, timeout: float = 30.0) -> None:
-    """Block until the ingest log shows the loaded commits. A log row can be read
-    only a moment after it was written; until then "Fetch sources" would not know
-    the commit and take the tip of the ref. Not an error when it takes longer:
-    the graph is loaded, and a fetch without a commit says so."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        runs = ingest.graph_runs(client, prefix)
-        if all(key in runs and runs[key]["commit"] == commit for key, commit in want.items()):
-            return
-        time.sleep(0.2)
 
 
 def _load_streams(client, src: Path, manifest: dict, prefix: str, replace: bool) -> None:
@@ -642,9 +670,9 @@ def unpack_bundle(archive_path, dest_dir, max_members: int = 64) -> dict:
     members: list[tarfile.TarInfo] = []
     try:
         with gzip.open(archive_path, "rb") as gz, \
-                tarfile.open(fileobj=sources.GuardedReader(gz, limit), mode="r:") as tar:
+                tarfile.open(fileobj=(reader := sources.GuardedReader(gz, limit)), mode="r:") as tar:
             total = 0
-            while (m := tar.next()) is not None:
+            while (m := reader.next_member(tar)) is not None:
                 members.append(m)
                 total += max(m.size, 0)
                 if len(members) > max_members:
@@ -674,7 +702,7 @@ def unpack_bundle(archive_path, dest_dir, max_members: int = 64) -> dict:
             for m in members:
                 with tar.extractfile(m) as src, open(dest / m.name, "wb") as fh:
                     shutil.copyfileobj(src, fh)
-    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+    except (tarfile.TarError, OSError, EOFError, RecursionError, zlib.error) as exc:
         raise BadBundle(f"not a gzipped tar archive: {exc}") from exc
     if section := sources.section_entries(manifest):
         sources.check_sources(dest / sources.SOURCES_FILE, section)

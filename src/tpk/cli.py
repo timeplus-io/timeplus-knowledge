@@ -167,6 +167,7 @@ def export(
     client = db.get_client(Settings.from_env())
     prefix = setting("TPK_STREAM_PREFIX", "db", "stream_prefix", "")
     entries = list(entry) if entry else None
+    db.ensure_schema(client, prefix)
     if entries:
         known = set(transfer.list_entry_keys(client, prefix=prefix))
         unknown = sorted(set(entries) - known)
@@ -178,7 +179,8 @@ def export(
         expected = {p.entry_key for p in plans if p.included}
         typer.echo("source files:")
         for p in plans:
-            typer.echo(f"  {p.entry_key:35s} " + ("yes" if p.included else f"no: {p.reason}"))
+            typer.echo(f"  {p.entry_key:35s} "
+                       + ("yes" + (f" (note: {p.note})" if p.note else "") if p.included else f"no: {p.reason}"))
     try:
         manifest = transfer.export_bundle(client, out, prefix=prefix, fmt=fmt, entries=entries,
                                           include_sources=not no_sources, only_sources=expected)
@@ -252,20 +254,19 @@ def fetch_sources_cmd(
     made from, without a new ingest. A private repository needs GITHUB_TOKEN.
     Run it where the server's checkout directory is (TPK_CHECKOUT_DIR)."""
     from tpk import sources
-    from tpk.ingest import graph_commits
+    from tpk.ingest import fetch_entry_sources
 
     client = db.get_client(Settings.from_env())
     prefix = setting("TPK_STREAM_PREFIX", "db", "stream_prefix", "")
-    entries = corpus.list_entries(client, prefix=prefix)
-    by_key = {entry_key(e): e for e in entries}
+    db.ensure_schema(client, prefix)
+    by_key = {entry_key(e): e for e in corpus.list_entries(client, prefix=prefix)}
     unknown = sorted(set(entry) - set(by_key))
     if unknown:
         raise typer.BadParameter(f"unknown corpus entries: {', '.join(unknown)}")
-    commits = graph_commits(client, prefix)
     failed = False
     for key in dict.fromkeys(entry):
         try:
-            typer.echo(f"{key}: {sources.fetch_sources(by_key[key], commits.get(key), entries).summary()}")
+            typer.echo(f"{key}: {fetch_entry_sources(client, by_key[key], prefix).summary()}")
         except sources.SourcesError as exc:
             failed = True
             typer.echo(str(exc), err=True)

@@ -35,17 +35,28 @@ def commit(folder: Path, files: dict[str, str | bytes], tag: str = "") -> str:
 
 class GitServer:
     """git over HTTP for the repositories under `root`. With `token`, every
-    request needs it as the password, the way GitHub asks for one."""
+    request needs it as the password, the way GitHub asks for one. With
+    `moved_to`, it answers the first request with a redirect to that URL.
+    `logins` has the Authorization header of every request that had one."""
 
-    def __init__(self, root: Path, token: str = ""):
+    def __init__(self, root: Path, token: str = "", moved_to: str = ""):
         want = "Basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
         self.asked: list[bool] = []
-        asked = self.asked
+        self.logins: list[str] = []
+        asked, logins = self.asked, self.logins
 
         class Handler(BaseHTTPRequestHandler):
             def _serve(self):
+                if login := self.headers.get("Authorization"):
+                    logins.append(login)
                 ok = not token or self.headers.get("Authorization") == want
                 asked.append(ok)
+                if ok and moved_to:
+                    self.send_response(301)
+                    self.send_header("Location", moved_to + self.path)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if not ok:
                     self.send_response(401)
                     self.send_header("WWW-Authenticate", 'Basic realm="t"')

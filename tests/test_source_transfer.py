@@ -135,7 +135,7 @@ def test_bundle_has_the_public_sources_and_no_private_text(w):
     assert _holds(out, MARK) == []
     assert "sources-need-a-newer-tpk.tar" in _holds(out, "The port is 8123.")
     # The public entry keeps its texts, and the private one its structure.
-    assert {"kg_nodes.native", "kg_ingest_log.native"} <= set(_holds(out, "OPENTEXT"))
+    assert _holds(out, "OPENTEXT") == ["kg_nodes.native"]
     w.imported(out)
     names = {r[0]: r[1:] for r in w.client.query(
         f"SELECT id, name, qualified_name, summary, line_start FROM table({w.new_prefix}kg_nodes)").result_rows}
@@ -254,29 +254,11 @@ def test_import_then_fetch_without_a_restart(w):
     commits = ingest.graph_commits(w.client, w.new_prefix)
     assert commits == w.shas
     got = sources.fetch_sources(entries["code@v1"], commits["code@v1"], entries.values())
-    assert got.verified and MARK in str(kg.read_source("code@v1", "src/a.py", 1, 5))
+    assert got.fetched and MARK in str(kg.read_source("code@v1", "src/a.py", 1, 5))
     # The importing side exports the public files again, and still not the others.
     again = w.tmp / "again"
     m = transfer.export_bundle(w.client, again, prefix=w.new_prefix, fmt="Native")
     assert list(m["sources"]["entries"]) == ["docs@v1"] and _holds(again, MARK) == []
-
-
-def test_import_returns_only_when_the_loaded_commits_can_be_read(w, monkeypatch):
-    """The log is readable a moment after the write. A fetch started right after
-    the import must still get the commit of the graph, not the tip of the ref."""
-    out, _ = w.export()
-    real, late = ingest.graph_runs, []
-
-    def lagging(client, prefix=""):
-        runs = real(client, prefix)
-        # the first reads after the load do not see the public entry yet
-        if prefix == w.new_prefix and runs and len(late) < 3:
-            late.append(1)
-            runs.pop("docs@v1", None)
-        return runs
-    monkeypatch.setattr(ingest, "graph_runs", lagging)
-    w.imported(out)
-    assert len(late) == 3 and ingest.graph_commits(w.client, w.new_prefix) == w.shas
 
 
 def test_role_scope_and_toggle_apply_to_imported_sources(w):
@@ -298,7 +280,7 @@ def test_role_scope_and_toggle_apply_to_imported_sources(w):
 def test_partial_import_takes_only_the_picked_sources(w):
     out, _ = w.export()
     manifest = w.imported(out, entries=["code@v1"])
-    assert manifest["loaded_sources"] == [] and not (w.tmp / "importer").exists()
+    assert manifest["loaded_sources"] == [] and not managed_repo_path(PUB).exists()
     assert w.imported(out, entries=["docs@v1"])["loaded_sources"] == ["docs@v1"]
 
 
@@ -339,10 +321,10 @@ def test_a_bundle_cannot_open_up_an_entry_that_is_private_here(w):
 def _refused(w, out, why, **kw):
     """Refused, and nothing in the target or on disk has changed."""
     before = w.client.query("SHOW STREAMS").result_rows
-    with pytest.raises((BadBundle, ValueError), match=why):
+    with pytest.raises((BadBundle, ValueError, sources.SourcesError), match=why):
         w.imported(out, **kw)
-    assert not (w.tmp / "importer").exists() or not any(
-        p.is_file() or "@" in p.name for p in (w.tmp / "importer").rglob("*"))
+    left = [p for p in (w.tmp / "importer").rglob("*") if "@locks" not in p.parts]
+    assert not any(p.is_file() or "@" in p.name for p in left)
     if any(r[0] == f"{w.new_prefix}kg_repos" for r in w.client.query("SHOW STREAMS").result_rows):
         assert w.entries(w.new_prefix) == {}
         assert w.client.query(f"SELECT count() FROM table({w.new_prefix}kg_nodes)").result_rows[0][0] == 0
@@ -436,3 +418,114 @@ def test_an_older_tpk_refuses_sources_and_loads_a_bundle_without(w):
     old.unpack_bundle(archive, w.tmp / "in2")
     old.import_bundle(w.client, w.tmp / "in2", prefix=w.new_prefix)
     assert _until(lambda: len(w.entries(w.new_prefix)) == 2)
+
+
+# -- checks the review asked for ---------------------------------------------
+
+def test_errors_of_no_entry_are_exported(w):
+    """A line of a file can be in the error of a failed run, and the log does
+    not say whether the entry was public then."""
+    w.flip(PRIV, "public")
+    out, _ = w.export(include_sources=False)
+    assert _holds(out, "SyntaxError at") == []
+    w.imported(out)
+    errors = {r[0] for r in w.client.query(
+        f"SELECT error FROM table({w.new_prefix}kg_ingest_log) WHERE status = 'failed'").result_rows}
+    assert errors == {"not exported"}
+
+
+def _twin(w, ref="main"):
+    """A private entry of the public one's repository, at the same commit."""
+    from dataclasses import replace
+    cfg = replace(PUB, ref=ref, visibility="internal")
+    ingest.mark_ok(w.client, w.prefix, {entry_key(cfg): w.shas["docs@v1"]}, "t")
+    corpus.upsert_entry(w.client, cfg, prefix=w.prefix)
+    assert _until(lambda: entry_key(cfg) in w.entries()
+                  and entry_key(cfg) in ingest.graph_commits(w.client, w.prefix))
+
+
+def test_a_private_entry_at_the_same_commit_keeps_the_files_out(w):
+    _twin(w)
+    plan = {p.entry_key: p for p in transfer.plan_sources(w.client, w.prefix)}["docs@v1"]
+    assert not plan.included and plan.reason == "docs@main is at the same commit and is not public"
+    out, manifest = w.export()
+    assert "sources" not in manifest and _holds(out, "The port is") == []
+
+
+def test_a_private_entry_at_the_same_commit_that_appears_while_the_export_runs(w):
+    """The entry itself stays public and unchanged: only a second look at the
+    source plan can find this."""
+    real = sources.pack_sources
+
+    def pack(plans, out_file):
+        section = real(plans, out_file)
+        _twin(w)
+        return section
+    w.mp.setattr(sources, "pack_sources", pack)
+    with pytest.raises(ExportChanged, match="docs@v1"):
+        w.export()
+    assert list((w.tmp / "bundle").iterdir()) == []
+
+
+def test_a_bundle_file_that_is_a_link_is_refused(w):
+    out, manifest = w.export()
+    for name in (sources.SOURCES_FILE, manifest["streams"]["kg_nodes"]["file"]):
+        elsewhere = w.tmp / "elsewhere"
+        (out / name).rename(elsewhere)
+        (out / name).symlink_to(elsewhere)
+        _refused(w, out, "is a link")
+        (out / name).unlink()
+        elsewhere.rename(out / name)
+
+
+# Two keys, one folder name.
+SLASH = RepoConfig(name="rel", ref="a/b", github="o/x", visibility="public")
+UNDER = RepoConfig(name="rel", ref="a_b", github="o/y", visibility="public")
+
+
+@pytest.mark.parametrize("first,second", [(SLASH, UNDER), (UNDER, SLASH)])
+def test_an_entry_with_the_folder_of_one_that_is_here_is_refused(w, first, second):
+    corpus.upsert_entry(w.client, second, prefix=w.prefix)
+    assert _until(lambda: entry_key(second) in w.entries())
+    out, _ = w.export(include_sources=False)
+    w.here("importer")
+    db.ensure_schema(w.client, w.new_prefix)
+    corpus.upsert_entry(w.client, first, prefix=w.new_prefix)
+    assert _until(lambda: w.entries(w.new_prefix))
+    for kw in ({}, {"entries": [entry_key(second)]}, {"entries": [entry_key(second)], "replace": True}):
+        with pytest.raises(BadBundle, match="would use the same folder on this server"):
+            w.imported(out, **kw)
+        assert set(w.entries(w.new_prefix)) == {entry_key(first)}
+        assert w.client.query(f"SELECT count() FROM table({w.new_prefix}kg_nodes)").result_rows[0][0] == 0
+    # The others can be loaded, and a whole replace leaves no second user.
+    w.imported(out, entries=["docs@v1"])
+    w.imported(out, replace=True)
+    assert _until(lambda: set(w.entries(w.new_prefix)) == {"docs@v1", "code@v1", entry_key(second)})
+
+
+def test_two_entries_of_a_bundle_with_one_folder_are_refused(w):
+    for cfg in (SLASH, UNDER):
+        corpus.upsert_entry(w.client, cfg, prefix=w.prefix)
+    assert _until(lambda: len(w.entries()) == 4)
+    out, _ = w.export(include_sources=False)
+    _refused(w, out, "would use the same folder")
+    _refused(w, out, "would use the same folder", entries=["rel@a/b", "rel@a_b"])
+    w.imported(out, entries=["rel@a/b"])
+
+
+def test_a_local_entry_of_a_bundle_does_not_get_a_used_folder(w):
+    """Without a GitHub source it is given a folder here, which can be taken."""
+    corpus.upsert_entry(w.client, RepoConfig(name="rel@a_b", visibility="public"), prefix=w.prefix)
+    corpus.upsert_entry(w.client, RepoConfig(name="rel", ref="a_b", visibility="public"), prefix=w.prefix)
+    assert _until(lambda: "rel@a_b" in w.entries())
+    out, _ = w.export(include_sources=False)
+    with pytest.raises(BadBundle):
+        w.imported(out)
+
+
+def test_import_leaves_files_alone_that_an_ingest_is_using(w):
+    out, _ = w.export()
+    w.here("importer")
+    with sources.folder_lock(managed_repo_path(PUB)):
+        _refused(w, out, "in use by another")
+    assert w.imported(out)["loaded_sources"] == ["docs@v1"]

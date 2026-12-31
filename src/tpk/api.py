@@ -263,9 +263,7 @@ class JobManager:
             rec["phase"] = "fetch"
             rec["updated_at"] = datetime.now(timezone.utc).isoformat()
         client = db.get_client(Settings.from_env())
-        got = sources.fetch_sources(
-            cfg, ingest_mod.graph_commits(client, self.prefix).get(entry_key(cfg)),
-            corpus.list_entries(client, prefix=self.prefix))
+        got = ingest_mod.fetch_entry_sources(client, cfg, self.prefix)
         with self._jobs_lock:
             rec["message"] = got.summary()
             rec["status"] = "ok"
@@ -428,6 +426,7 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
         )
         last = ingest_mod.latest_status(client, prefix=prefix)
         commits = ingest_mod.graph_commits(client, prefix)
+        unfinished = ingest_mod.unfinished(client, prefix)
         out = []
         for e in entries:
             key = entry_key(e)
@@ -440,8 +439,10 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
                 "node_count": counts.get(key, 0),
                 "last_status": status, "last_sha": sha,
                 "last_time": str(t) if t else None,
-                # missing | ok | other | unverified (#108)
-                "sources": sources.source_state(e, commits.get(key)),
+                # missing | ok | other | unverified (#108), or unfinished: the
+                # graph is being written, or a run stopped halfway
+                "sources": "unfinished" if key in unfinished
+                else sources.source_state(e, commits.get(key)),
             })
         return out
 
@@ -501,7 +502,7 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
         """Per entry: would an export carry its source files, and if not, why
         (#108). For the export dialog; the export itself decides again."""
         return [{"entry_key": p.entry_key, "included": p.included, "reason": p.reason,
-                 "commit": p.commit} for p in transfer.plan_sources(_client(), prefix)]
+                 "commit": p.commit, "note": p.note} for p in transfer.plan_sources(_client(), prefix)]
 
     @router.get("/corpus/export")
     def export_corpus(format: str = Query("Parquet"),

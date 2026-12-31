@@ -9,11 +9,12 @@ type Repo = {
   node_count: number; last_status: string | null; last_sha: string | null;
   last_time: string | null;
   // Source files on the server (#108): "ok" = at the graph's commit, "other" =
-  // at another commit, "unverified" = there, but a commit is not known.
-  sources?: "missing" | "ok" | "other" | "unverified";
+  // at another commit, "unverified" = there, but a commit is not known,
+  // "unfinished" = the graph is being written or a run stopped halfway.
+  sources?: "missing" | "ok" | "other" | "unverified" | "unfinished";
 };
 // What an export would carry for one entry (GET /api/corpus/export/sources).
-type SourcePlan = { entry_key: string; included: boolean; reason: string; commit: string };
+type SourcePlan = { entry_key: string; included: boolean; reason: string; commit: string; note: string };
 type Job = {
   id: string; entry_key: string; status: string; nodes: number; edges: number;
   error: string | null; submitted_at: string; finished_at: string | null;
@@ -34,6 +35,7 @@ type Job = {
 const SOURCES_LABEL: Record<string, string> = {
   missing: "no source files", ok: "source files ready",
   other: "source files of another commit", unverified: "source files, commit not verified",
+  unfinished: "graph not complete: if no job is running, reindex or import again",
 };
 
 // One ingest run from the persistent log (#15): UI, CLI and kubectl runs alike.
@@ -652,7 +654,10 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                             {exportSources ? "In the file, for anyone who gets it:" : "Left out:"}
                           </div>
                           {withSources.map((p) => (
-                            <div key={p.entry_key}><code>{p.entry_key}</code> · text files at {p.commit.slice(0, 12)}</div>
+                            <div key={p.entry_key}>
+                              <code>{p.entry_key}</code> · text files at {p.commit.slice(0, 12)}
+                              {p.note && <div className="tk-corpus-sources-warn">{p.note}</div>}
+                            </div>
                           ))}
                         </div>
                       )}
@@ -724,6 +729,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                     {bundleSources.map(([k, i]) => (
                       <div key={k}><code>{k}</code> · {i.files} {i.files === 1 ? "file" : "files"}, {sizeLabel(i.bytes)}</div>
                     ))}
+                    <div>A bundle cannot prove that these files are really those of the commit it names. Import only from someone you trust.</div>
                   </div>
                 )}
                 {importPeek === "none" && (
@@ -805,6 +811,12 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
               </div>
               {fetching.sources === "other" && (
                 <div className="tk-form-hint">Replaces the files on this server, which are of another commit.</div>
+              )}
+              {fetching.sources === "unfinished" && (
+                <div className="tk-form-hint">
+                  The graph of this entry is not complete, so the commit is not certain. Unless a running job finishes
+                  first, this will fail and change nothing; reindex the entry or import it again.
+                </div>
               )}
               {error && <div className="tk-manage-error">{error}</div>}
               <div className="tk-modal-footer">

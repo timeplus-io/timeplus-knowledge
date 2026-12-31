@@ -44,7 +44,7 @@ def _viewer(c, tp, caps, keys=("docs@v1", "code@v1")):
 def test_the_dialog_is_told_before_the_file_is_written(api, w):  # noqa: F811
     plan = {p["entry_key"]: p for p in api.get("/api/corpus/export/sources").json()}
     assert plan["docs@v1"] == {"entry_key": "docs@v1", "included": True, "reason": "",
-                               "commit": w.shas["docs@v1"]}
+                               "commit": w.shas["docs@v1"], "note": ""}
     assert plan["code@v1"]["included"] is False and plan["code@v1"]["reason"] == "not public"
 
 
