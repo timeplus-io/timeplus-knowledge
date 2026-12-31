@@ -99,6 +99,7 @@ export the matching env var — whichever suits your deployment. Secrets are
 | `TPK_CHECKOUT_DIR` | `[server].checkout_dir` | `~/.tpk/checkouts` | GitHub checkout cache |
 | `TPK_TRANSFER_DIR` | `[server].transfer_dir` | system temp dir | Scratch space for corpus export/import through the UI (#102) |
 | `TPK_IMPORT_MAX_MB` | `[server].import_max_mb` | `2048` | Upload cap for `POST /api/corpus/import` (`0` = unlimited) |
+| `TPK_TOOL_TIMEOUT` | `[server].tool_timeout` | `25` | Seconds one knowledge-graph tool call (chat agent, MCP, Explorer) may take before it ends with a clear error; keep it below your MCP client's own limit (`0` = no limit) |
 | `TPK_SESSION_TTL` | `[server].session_ttl` | `86400` | Login session lifetime (seconds) |
 | `TPK_CHAT_AUDIT` | `[server].chat_audit` | `true` | Chat Q&A auditing (`false`/`0` disables) |
 | `TPK_DAILY_TOKEN_LIMIT` | `[server].daily_token_limit` | `500000` | Global fallback per-user daily token budget for non-admins (`0` = unlimited; a per-user or role `daily_token_limit` wins) |
@@ -583,6 +584,31 @@ registry row, nodes and edges before loading (the append-only ingest log keeps
 its history). Unknown keys are rejected before anything is written, on both
 sides.
 
+#### After an import: no source files (#106)
+
+A bundle holds the graph, **not the source files**: names, kinds, paths, start
+lines, relations, communities, and for docs the extracted headings, concepts
+and short rationale phrases. On a deployment that only imported the corpus:
+
+- The agent answers from the graph: what exists, where, what calls or contains
+  what, which documents cover a topic. It cannot quote code or docs, or give a
+  detail that is only in the text (a default value, a function body); it says
+  so and names the file instead.
+- `read_source` is not offered to the chat agent or to MCP clients while none
+  of the entries has files. If only some do, it is offered, and for the others
+  it answers `SOURCE_UNAVAILABLE` plus what the graph records about that file.
+
+To get full answers, put a checkout of the same ref where `tpk` looks for it;
+no re-import, re-ingest or restart is needed:
+
+    git clone --depth 1 -b <ref> https://github.com/<org>/<repo> \
+        "$TPK_CHECKOUT_DIR/<name>/<ref>"      # any "/" in <ref> becomes "_"
+
+(`TPK_CHECKOUT_DIR` defaults to `~/.tpk/checkouts`; it must be a persistent
+volume readable by the server.) Every role with `source:view` can then read
+those files, as on the instance that ran the ingest. An MCP client may need to
+reconnect to see the tool.
+
 Streams under `TPK_STREAM_PREFIX` are exported/imported when that env var is
 set, matching the rest of the CLI.
 
@@ -774,7 +800,9 @@ fails to start, which shows up in `claude mcp list` as
 `✘ Failed to connect — -32000: MCP error -32000: Connection closed`.
 
 Tools: `search_entities`, `get_entity`, `neighbors`, `path_between`,
-`list_communities`, `read_source`. `path_between` returns `{found, mode,
+`list_communities`, `read_source` (listed only when the server has source files,
+see [After an import](#after-an-import-no-source-files-106)). All are marked
+read-only (`readOnlyHint`), and each call ends within `TPK_TOOL_TIMEOUT`. `path_between` returns `{found, mode,
 direction, path, note}`: `mode: "calls"` is a real directed call chain,
 `mode: "related"` only an association; when nothing is found it lists each
 end's direct callers/callees, because the extracted C++ call graph is

@@ -10,10 +10,14 @@ react to instead of aborting the whole run.
 
 from langchain_core.tools import tool
 
+from tpk.tools import SourceUnavailable, run_with_deadline
+
 
 def _safe(fn, *args, **kwargs):
     try:
-        return fn(*args, **kwargs)
+        return run_with_deadline(lambda: fn(*args, **kwargs))
+    except SourceUnavailable as exc:
+        return str(exc)  # an answer (this repo has no files here), not a failure to retry
     except Exception as exc:  # tool errors go back to the model as data
         return f"TOOL_ERROR ({type(exc).__name__}): {exc}"
 
@@ -77,8 +81,7 @@ def build_agent_tools(kg) -> list:
         one. When found is false, `callees_of_a` / `callers_of_b` list the
         direct calls at each end: the extracted call graph is incomplete
         (C++ virtual dispatch, untyped member calls), so continue from those
-        with neighbors() and read_source rather than concluding "no
-        connection". max_depth is capped at 12."""
+        with neighbors() rather than concluding "no connection". max_depth is capped at 12."""
         return _safe(kg.path_between, id_a, id_b, max_depth=max_depth, mode=mode)
 
     @tool
@@ -97,7 +100,8 @@ def build_agent_tools(kg) -> list:
     @tool
     def read_source(repo: str, file_path: str, line_start: int, line_end: int) -> str:
         """Read exact lines from a repo checkout (capped at 400 lines) so
-        answers can quote real code or docs."""
+        answers can quote real code or docs. A SOURCE_UNAVAILABLE result means
+        this server has no files for that repo: do not call it again there."""
         return _safe(kg.read_source, repo, file_path, line_start, line_end)
 
     return [search_entities, get_entity, neighbors, path_between, list_communities, read_source]

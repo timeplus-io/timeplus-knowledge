@@ -87,6 +87,20 @@ function normalizeLines(raw: string): string[] {
   return trimmed.split("\n");
 }
 
+// Why a source read failed, in the server's own words when it gives any (e.g.
+// "The source files of docs@main are not on this server ..." on a deployment
+// that only imported the corpus, #106).
+export function sourceErrorText(err: unknown): string {
+  const body = String(err instanceof Error ? err.message : err).replace(/^\d+: /, "");
+  try {
+    const detail = JSON.parse(body).detail;
+    if (typeof detail === "string" && detail) return detail;
+  } catch {
+    // not a JSON error body: fall through
+  }
+  return "Source unavailable";
+}
+
 export function readSource(
   repo: string,
   filePath: string,

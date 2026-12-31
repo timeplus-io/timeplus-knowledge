@@ -1,6 +1,7 @@
 """Chat agent over the knowledge graph: model factory (Task 1), tools +
 graph assembly (this task)."""
 
+import asyncio
 import os
 
 from langchain_anthropic import ChatAnthropic
@@ -9,6 +10,7 @@ from langgraph.prebuilt import create_react_agent
 
 from tpk.agent_tools import build_agent_tools
 from tpk.config import AgentConfig, RepoConfig, entry_key
+from tpk.tools import ROLE_SCOPE, can_read_source, run_with_deadline
 
 _PLACEHOLDER_KEY = "placeholder-gateway-key"
 
@@ -66,14 +68,89 @@ def build_chat_model(cfg: AgentConfig):
 RECURSION_LIMIT = 40
 
 
-def system_prompt(repos) -> str:
-    """`repos` may be a dict[str, RepoConfig] (legacy) or an iterable of
+_NO_SOURCES = """
+NO SOURCE FILES: this deployment has the knowledge graph only. No tool can
+return the text of a file. A graph record holds an entity's name, kind,
+file path, start line and relations; for docs, also the headings, concepts
+and short rationale phrases taken from them. Therefore:
+- Answer from those facts: what exists, where it is, what calls or contains
+  what, which documents and concepts cover a topic.
+- When the question needs the text itself (exact behaviour, a default value,
+  a code body, precise wording), say in one sentence that this deployment
+  does not have the source files and name the file (repo/path:line) to open.
+  Do not keep searching for that text.
+- A record that only NAMES a concept is not evidence of how it works. Do
+  not explain a mechanism ("the write is forwarded to the leader, which
+  ...") from general knowledge, and never put a citation on such a
+  statement: the cited record does not say it. Say which documents cover
+  the mechanism and that its description is not available here. If you
+  conclude something from a name or a relation, write "inferred" next to it.
+"""
+
+_SOME_SOURCES_MISSING = """
+Entries marked [no source files here] have the graph only: never call
+read_source on them. Answer from their entities and relations; if the text
+of a file is needed, say it is not available here and name the file.
+"""
+
+
+def system_prompt(repos, sources: dict[str, bool] | None = None) -> str:
+    """`sources` says per entry key whether its files are on this server
+    (KnowledgeGraph.source_status); None = unknown, treated as present.
+
+    `repos` may be a dict[str, RepoConfig] (legacy) or an iterable of
     RepoConfig (e.g. live corpus entries from corpus.list_entries)."""
     entries = list(repos.values()) if isinstance(repos, dict) else list(repos)
+    missing = {k for k, present in (sources or {}).items() if not present}
+    readable = sources is None or any(sources.values())
     corpus = "\n".join(
         f"- {entry_key(r)} ({r.visibility}): {r.description or 'no description'}"
+        + (" [no source files here]" if readable and entry_key(r) in missing else "")
         for r in entries
     )
+    if not readable:
+        corpus += "\n" + _NO_SOURCES
+    elif any(entry_key(r) in missing for r in entries):
+        corpus += "\n" + _SOME_SOURCES_MISSING
+
+    # Wording that only makes sense with files to read.
+    if readable:
+        explore = """neighbors / path_between / get_entity to explore, and read_source
+   to quote real code or docs."""
+        at_break = """direction="out") a hop at a time, and read_source the function body at
+   the break to see what it really calls (e.g. `storage->write(...)`),
+   then search for the implementations and continue from there. Report
+   the chain you reconstructed and mark which hops came from the graph
+   and which from reading the code, rather than answering "not found"."""
+        cite = """the documentation"), and read_source the key files so they appear in
+   the UI's Sources panel. Do NOT number citations as [1], [2] and do NOT
+   append a separate "Citations"/"Sources" list — the Sources panel is the
+   source list, and hand-numbered citations only drift from it."""
+        dead_end = """At a dead end, read_source the function you are stuck in and look at
+      what it actually calls. For a call through an interface such as
+      `x->write(...)`, find the implementations by method name —
+      search_entities("::write", kinds=["function"]) — pick the one that
+      fits the context (the class named in the code, or the subsystem you
+      are heading for), and continue from it with step c."""
+        marks = """marking every hop [graph] (an edge
+      you saw) or [code] (you read the call in the source), and say where
+      the chain is still unconfirmed."""
+    else:
+        explore = "neighbors / path_between / get_entity to explore."
+        at_break = """direction="out") a hop at a time, then search for likely
+   implementations of the interface at the break and continue from there.
+   Report the chain you reconstructed and mark which hops are graph edges
+   and which you inferred, rather than answering "not found"."""
+        cite = """the documentation"). Do NOT number citations as [1], [2] and do NOT
+   append a separate "Citations"/"Sources" list."""
+        dead_end = """At a dead end, the function probably calls through an interface.
+      Find candidate implementations by method name —
+      search_entities("::write", kinds=["function"]) — pick the one that
+      fits the subsystem you are heading for, and continue from it with
+      step c."""
+        marks = """marking every hop [graph] (an edge
+      you saw) or [inferred] (you chose a candidate), and say where the
+      chain is still unconfirmed."""
     return f"""You are the Timeplus knowledge agent. You answer questions about
 Timeplus — its code, design, architecture, and devops — using ONLY the
 knowledge graph tools available to you.
@@ -83,8 +160,7 @@ The knowledge graph covers these repositories:
 
 Rules:
 1. Ground every answer in tool results. Start with search_entities, then
-   use neighbors / path_between / get_entity to explore, and read_source
-   to quote real code or docs. Prefer one tool call at a time, reading
+   use {explore} Prefer one tool call at a time, reading
    each result before deciding the next step — this keeps your reasoning
    clearer even though the backend now supports concurrent tool calls.
    LEAN ON THE GRAPH, not just keyword search. Once you have a central
@@ -108,11 +184,7 @@ Rules:
    pointer aliases), so a chain usually BREAKS where the code calls
    through an interface. When found is false, do not stop: take
    `callees_of_a` / `callers_of_b`, walk neighbors(id, rels=["calls"],
-   direction="out") a hop at a time, and read_source the function body at
-   the break to see what it really calls (e.g. `storage->write(...)`),
-   then search for the implementations and continue from there. Report
-   the chain you reconstructed and mark which hops came from the graph
-   and which from reading the code, rather than answering "not found".
+   {at_break}
 2. search_entities' `kinds` filter only accepts these exact values: function
    (functions AND methods, named `Class::method`), class, member (a class
    field or a method that is only declared), symbol (a bare type / alias
@@ -126,10 +198,7 @@ Rules:
 3. Ground and cite in prose. When a claim rests on a specific file or
    doc, reference it inline as repo/file_path:line (the entity's repo,
    file_path, and a SPECIFIC line — never a bare filename or a vague "see
-   the documentation"), and read_source the key files so they appear in
-   the UI's Sources panel. Do NOT number citations as [1], [2] and do NOT
-   append a separate "Citations"/"Sources" list — the Sources panel is the
-   source list, and hand-numbered citations only drift from it. Never
+   {cite} Never
    state a command, URL, version number, or default value unless it came
    from a tool result — if you cannot ground a detail, omit it rather than
    filling the gap with plausible-sounding or "typical" content.
@@ -168,15 +237,8 @@ Rules:
       rels=["calls"], direction="out") from the start (and
       direction="in" from the end), following the callee that leads
       toward the other endpoint.
-   d. At a dead end, read_source the function you are stuck in and look at
-      what it actually calls. For a call through an interface such as
-      `x->write(...)`, find the implementations by method name —
-      search_entities("::write", kinds=["function"]) — pick the one that
-      fits the context (the class named in the code, or the subsystem you
-      are heading for), and continue from it with step c.
-   e. Answer with the chain in order, marking every hop [graph] (an edge
-      you saw) or [code] (you read the call in the source), and say where
-      the chain is still unconfirmed.
+   d. {dead_end}
+   e. Answer with the chain in order, {marks}
    A trace may use up to 18 tool calls instead of the usual 12.
 8. PROTECT SOURCE CODE. Read and search the code freely to ground your
    answer, and quote only the SHORT snippets needed to explain a point —
@@ -196,13 +258,24 @@ def build_agent(
 ):
     chat_model = model if model is not None else build_chat_model(cfg)
     tools = build_agent_tools(kg)
-    if corpus_provider is None:
-        return create_react_agent(chat_model, tools, prompt=system_prompt(repos))
+    prompt_for = live_prompt(repos, corpus_provider or (lambda: repos), kg)
 
-    return create_react_agent(chat_model, tools, prompt=live_prompt(repos, corpus_provider))
+    # Both hooks query the database, so they run in a worker thread: on the
+    # event loop a slow query would freeze every other request.
+    async def prompt(state):
+        return await asyncio.to_thread(prompt_for, state)
+
+    async def model_for_turn(state, runtime):
+        """Do not offer read_source when the caller can reach no source files:
+        a model that sees the tool keeps trying other paths (#106). The tool
+        node still knows it, so a call made anyway gets its clear answer."""
+        readable = await asyncio.to_thread(can_read_source, kg)
+        return chat_model.bind_tools([t for t in tools if readable or t.name != "read_source"])
+
+    return create_react_agent(model_for_turn, tools, prompt=prompt)
 
 
-def live_prompt(repos, corpus_provider):
+def live_prompt(repos, corpus_provider, kg=None):
     """Per-turn prompt builder. `repos` seeds the fallback corpus: if
     `corpus_provider()` raises (e.g. a transient DB failure), the turn must
     still get a usable prompt instead of the chat dying with an error event.
@@ -212,14 +285,12 @@ def live_prompt(repos, corpus_provider):
     The corpus list is narrowed to the turn's ROLE_SCOPE (a role's entries,
     or the anonymous public scope, #94): the same ContextVar the tools obey,
     so the prompt never advertises entries the tools cannot reach."""
-    from tpk.tools import ROLE_SCOPE
-
     last_good_repos = repos
 
     def _prompt(state):
         nonlocal last_good_repos
         try:
-            last_good_repos = corpus_provider()
+            last_good_repos = run_with_deadline(corpus_provider)
         except Exception:
             pass  # keep serving the last successful (or seed) corpus
         entries = (list(last_good_repos.values()) if isinstance(last_good_repos, dict)
@@ -227,6 +298,10 @@ def live_prompt(repos, corpus_provider):
         scope = ROLE_SCOPE.get()
         if scope is not None:
             entries = [r for r in entries if entry_key(r) in scope]
-        return [{"role": "system", "content": system_prompt(entries)}] + list(state["messages"])
+        try:
+            sources = run_with_deadline(kg.source_status)
+        except Exception:
+            sources = None  # unknown: keep the standard instructions
+        return [{"role": "system", "content": system_prompt(entries, sources)}] + list(state["messages"])
 
     return _prompt

@@ -17,7 +17,7 @@ from starlette.routing import Route
 import tpk.auth as auth_mod
 from tpk.config import as_bool, setting
 from tpk.mcp_server import build_server
-from tpk.tools import ROLE_SCOPE
+from tpk.tools import ROLE_SCOPE, ToolTimeout, run_with_deadline
 
 log = logging.getLogger("tpk.mcp")
 
@@ -79,7 +79,12 @@ class McpAuth:
             return
         authorization = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
         try:
-            user, token_id = await run_in_threadpool(self._authenticate, authorization)
+            try:
+                user, token_id = await run_in_threadpool(
+                    run_with_deadline, lambda: self._authenticate(authorization))
+            except ToolTimeout:
+                log.error("mcp auth store did not answer in time")
+                raise HTTPException(503, "auth store unavailable")
         except HTTPException as e:
             # /mcp is the only network-reachable credential check, so every
             # rejection leaves a trace -- otherwise token probing is invisible.
@@ -124,9 +129,9 @@ def make_guard(auth, prefix: str = ""):
             token = ROLE_SCOPE.set(scope)
             try:
                 return fn()
-            except (PermissionError, ValueError):
+            except (PermissionError, ValueError, ToolTimeout):
                 # User-facing by design (missing capability, unknown repo,
-                # file not found): the caller needs to read these.
+                # file not found, time limit): the caller needs to read these.
                 raise
             except Exception:
                 # Anything else carries driver/SQL/host detail that a remote
@@ -136,7 +141,8 @@ def make_guard(auth, prefix: str = ""):
             finally:
                 ROLE_SCOPE.reset(token)
 
-        return await run_in_threadpool(work)
+        # Around `work`, not just `fn`: the scope lookup talks to the DB too.
+        return await run_in_threadpool(run_with_deadline, work)
 
     return guard
 

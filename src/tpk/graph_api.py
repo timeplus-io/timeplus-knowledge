@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 
 import tpk.auth as auth_mod
-from tpk.tools import ROLE_SCOPE
+from tpk.tools import ROLE_SCOPE, SourceUnavailable, ToolTimeout, run_with_deadline
 
 
 def create_graph_router(kg, auth, prefix: str = "") -> APIRouter:
@@ -24,7 +24,9 @@ def create_graph_router(kg, auth, prefix: str = "") -> APIRouter:
         scope = await run_in_threadpool(_scope)
         token = ROLE_SCOPE.set(scope) if scope is not None else None
         try:
-            return await run_in_threadpool(fn)
+            return await run_in_threadpool(run_with_deadline, fn)
+        except ToolTimeout:
+            raise HTTPException(504, "the knowledge graph did not answer in time")
         finally:
             if token is not None:
                 ROLE_SCOPE.reset(token)
@@ -87,6 +89,8 @@ def create_graph_router(kg, auth, prefix: str = "") -> APIRouter:
                      user=Depends(auth.require_cap(auth_mod.CAP_SOURCE_VIEW))):
         try:
             lines = await _scoped(user, lambda: kg.read_source(repo, file_path, line_start, line_end))
+        except SourceUnavailable as exc:
+            raise HTTPException(404, exc.short)
         except ValueError as exc:
             raise HTTPException(404, str(exc))
         return {"repo": repo, "file_path": file_path, "line_start": line_start,

@@ -207,6 +207,8 @@ def import_bundle(
     if entries:
         typer.echo(f"entries loaded: {', '.join(entries)}")
     typer.echo("import complete")
+    typer.echo("note: a bundle holds the graph, not the source files. Without a checkout on this "
+               "host read_source has nothing to read; see 'After an import' in the README.")
 
 
 @app.command(name="eval")

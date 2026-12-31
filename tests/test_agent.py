@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from tpk.agent import RECURSION_LIMIT, build_agent, system_prompt
@@ -87,7 +88,7 @@ def test_build_agent_answers_via_fake_model(monkeypatch):
     agent = build_agent(
         FakeKG(), AgentConfig(provider="openai", model="x"), REPOS, model=fake
     )
-    result = agent.invoke({"messages": [("user", "what is proton?")]})
+    result = asyncio.run(agent.ainvoke({"messages": [("user", "what is proton?")]}))
     assert result["messages"][-1].content == "grounded answer"
 
 
@@ -119,7 +120,7 @@ def test_build_agent_with_corpus_provider_renders_live_prompt(monkeypatch):
         FakeKG(), AgentConfig(provider="openai", model="x"), {},
         model=fake, corpus_provider=provider,
     )
-    result = agent.invoke({"messages": [("user", "hi")]})
+    result = asyncio.run(agent.ainvoke({"messages": [("user", "hi")]}))
     assert result["messages"][-1].content == "ok"
     assert seen  # provider consulted during invocation
 
@@ -148,7 +149,7 @@ def test_build_agent_falls_back_to_seed_corpus_when_provider_raises(monkeypatch)
         FakeKG(), AgentConfig(provider="openai", model="x"), REPOS,
         model=fake, corpus_provider=broken_provider,
     )
-    result = agent.invoke({"messages": [("user", "hi")]})
+    result = asyncio.run(agent.ainvoke({"messages": [("user", "hi")]}))
 
     assert result["messages"][-1].content == "fallback ok"
     system_text = seen_messages[0][0].content

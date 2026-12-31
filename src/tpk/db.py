@@ -24,7 +24,7 @@ import time
 import timeplus_connect
 from timeplus_connect.driver.httputil import default_pool_manager
 
-from tpk.config import Settings, database, db_backend
+from tpk.config import Settings, database, db_backend, tool_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,9 @@ def delete(client, stream: str, where: str, parameters: dict, pk: tuple[str, ...
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
-def get_client(settings: Settings):
+def get_client(settings: Settings, read_timeout: float | None = None):
+    """`read_timeout` (seconds) replaces the driver's 300s wait for a response;
+    None keeps the default (schema work, ingest and import can be slow)."""
     kwargs = dict(
         host=settings.host,
         port=settings.port,
@@ -97,7 +99,17 @@ def get_client(settings: Settings):
     # to pick a pool manager itself, so hand it the plain one.
     if settings.host.lower() in _LOOPBACK_HOSTS:
         kwargs["pool_mgr"] = default_pool_manager()
+    if read_timeout:
+        kwargs["send_receive_timeout"] = read_timeout
     return timeplus_connect.get_client(**kwargs)
+
+
+def get_graph_client(settings: Settings):
+    """The client KnowledgeGraph reads through. One stuck response would hold
+    its lock and stall every tool call, so its read timeout sits just above
+    the per-call limit (tools.run_with_deadline)."""
+    limit = tool_timeout()
+    return get_client(settings, read_timeout=limit + 5 if limit else None)
 
 
 def connect_with_retry(settings: Settings, timeout_s: float = 60.0,

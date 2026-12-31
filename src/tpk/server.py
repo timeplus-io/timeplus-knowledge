@@ -101,6 +101,15 @@ def _usage_tokens(msg) -> int:
     return 0
 
 
+def _tool_failed(output) -> bool:
+    """A tool result that reports a failure instead of data (see
+    agent_tools._safe). A failed read is not a citation: there is nothing to
+    open behind it (#106)."""
+    text = getattr(output, "content", output)
+    return getattr(output, "status", None) == "error" or (
+        isinstance(text, str) and text.startswith(("TOOL_ERROR", "SOURCE_UNAVAILABLE")))
+
+
 def _build_kg_and_repos(prefix: str = ""):
     """Production path: one shared `KnowledgeGraph` (+ the parsed repo
     config it needs) built up front in `create_app`, reused by both the
@@ -117,7 +126,7 @@ def _build_kg_and_repos(prefix: str = ""):
     db.ensure_schema(client, prefix)
     corpus.seed_from_toml(client, REPOS_TOML, prefix=prefix)
     kg = KnowledgeGraph(
-        client,
+        db.get_graph_client(settings),
         stream_prefix=prefix,
         repo_paths=resolved_repo_paths(repos),
     )
@@ -480,7 +489,8 @@ def create_app(
                             # unexpected shape) must never break the token stream,
                             # so any failure here is logged and skipped.
                             try:
-                                if name == "read_source":
+                                if name == "read_source" and not _tool_failed(
+                                        event.get("data", {}).get("output")):
                                     repo = args["repo"]
                                     file_path = args["file_path"]
                                     line_start = args["line_start"]

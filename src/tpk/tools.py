@@ -3,18 +3,89 @@
 Consumed by the MCP server (this plan) and the LangGraph agent (follow-up plan).
 """
 
+import math
 import threading
 import time
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 
 from tpk import db
+from tpk.config import tool_timeout
 
 # Per-request cap on which corpus entry keys are queryable. `None` means
 # unrestricted (admin chat, MCP server, CLI). Set/reset by the /chat
 # handler for non-admin users; langchain-core's executor copies the
 # contextvars context into tool threads, so tool calls observe it.
 ROLE_SCOPE: ContextVar[frozenset[str] | None] = ContextVar("ROLE_SCOPE", default=None)
+
+# (monotonic end time, limit in seconds) of the tool call running in this
+# context, set by run_with_deadline; None = no limit.
+_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar("_DEADLINE", default=None)
+
+
+class ToolTimeout(TimeoutError):
+    """A tool call ran into the time limit."""
+
+    def __init__(self, limit: float):
+        super().__init__(
+            f"the call did not finish within the {limit:g}s time limit and was stopped. "
+            "Do not repeat it unchanged: narrow it (fewer hops, a repo or kind filter, "
+            "a smaller limit) or answer from what you already have.")
+
+
+class SourceUnavailable(ValueError):
+    """The graph covers this repo, but its files are not on this server -- the
+    normal state of a deployment that only imported a corpus bundle (#106).
+    `str()` is written for the model that called read_source; `short` for a
+    person looking at the UI."""
+
+    def __init__(self, repo: str, known: str = ""):
+        self.short = f"The source files of {repo} are not on this server; only its knowledge graph is."
+        super().__init__(
+            f"SOURCE_UNAVAILABLE: {self.short} Do not call read_source for {repo} again, with "
+            "this or any other path. Work from the graph: search_entities (file names and paths "
+            "match too), get_entity, neighbors. If the answer needs the text of the file, say so "
+            "and name the file; do not guess what it contains." + known)
+
+
+def run_with_deadline(fn, limit: float | None = None):
+    """Run a blocking tool call for at most `limit` seconds (default: the
+    TPK_TOOL_TIMEOUT setting; 0 = no limit), then raise ToolTimeout.
+
+    Python cannot interrupt a thread that waits on a socket, so the work runs
+    in a daemon thread that is abandoned at the limit. It does not linger:
+    every query it makes carries the remaining time (see _query_rows). The
+    caller's contextvars (ROLE_SCOPE) are copied into the thread."""
+    limit = tool_timeout() if limit is None else limit
+    if limit <= 0:
+        return fn()
+    done, box = threading.Event(), {}
+
+    def work():
+        _DEADLINE.set((time.monotonic() + limit, limit))
+        try:
+            box["result"] = fn()
+        except BaseException as exc:  # re-raised in the caller's thread
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=copy_context().run, args=(work,), daemon=True, name="tpk-tool").start()
+    if not done.wait(limit):
+        raise ToolTimeout(limit)
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def can_read_source(kg) -> bool:
+    """Whether to offer read_source to the current caller. When that cannot be
+    determined (database trouble), offer it: read_source explains itself."""
+    try:
+        return run_with_deadline(kg.has_any_source)
+    except Exception:
+        return True
+
 
 NODE_FIELDS = [
     "id", "repo", "kind", "name", "qualified_name", "file_path",
@@ -72,6 +143,9 @@ class KnowledgeGraph:
     DEFAULT_COMMUNITIES = 50
     MAX_COMMUNITIES = 200
     COMMUNITY_LABEL_SIZE = 3
+    # What read_source lists from the graph when it has no file to read.
+    MAX_OUTLINE = 40
+    MAX_SAME_NAME_PATHS = 10
 
     def __init__(self, client, stream_prefix: str = "",
                  repo_paths: dict[str, Path] | None = None,
@@ -99,8 +173,28 @@ class KnowledgeGraph:
         `self._lock` for the duration of the call so overlapping tool calls
         (parallel LangGraph tool dispatch, concurrent /chat requests, the MCP
         server) never issue concurrent queries on the shared session."""
-        with self._lock:
-            return self.client.query(sql, parameters=parameters).result_rows
+        deadline = _DEADLINE.get()
+        if deadline is None:
+            with self._lock:
+                return self.client.query(sql, parameters=parameters).result_rows
+        end, limit = deadline
+        if not self._lock.acquire(timeout=max(end - time.monotonic(), 0)):
+            raise ToolTimeout(limit)
+        try:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise ToolTimeout(limit)
+            # The engine gives up too, so an abandoned call frees the session.
+            return self.client.query(
+                sql, parameters=parameters,
+                settings={"max_execution_time": math.ceil(remaining)},
+            ).result_rows
+        except Exception as exc:
+            if time.monotonic() >= end and not isinstance(exc, ToolTimeout):
+                raise ToolTimeout(limit) from exc
+            raise
+        finally:
+            self._lock.release()
 
     def _corpus_state(self) -> tuple[list[str] | None, dict[str, Path]]:
         """Enabled entry keys + their resolved paths, cached for
@@ -121,6 +215,8 @@ class KnowledgeGraph:
             if entries:
                 keys = corpus.enabled_keys_from(entries)
                 paths = corpus.entry_paths([e for e in entries if e.enabled])
+        except ToolTimeout:
+            raise  # never cache "no filtering" because one call ran out of time
         except Exception:
             keys, paths = None, {}
         # Intentionally written without `self._lock`. This is a benign race
@@ -334,11 +430,12 @@ class KnowledgeGraph:
             "depth": f"no path within max depth {depth}",
             "exhausted": "no path: the graph records no connection between them",
         }[why]
+        bridge = " and use read_source to bridge a missing hop" if self.has_any_source() else ""
         return {
             **out,
             "note": note + ". The extracted call graph is incomplete (virtual dispatch and "
                     "untyped member calls are missing): walk neighbors() from the hints "
-                    "below and use read_source to bridge a missing hop.",
+                    f"below{bridge}.",
             "callees_of_a": self._call_hints(id_a, "out"),
             "callers_of_b": self._call_hints(id_b, "in"),
         }
@@ -506,28 +603,98 @@ class KnowledgeGraph:
             c["top_dirs"], c["top_files"] = labels.get((c["repo"], c["community"]), ([], []))
 
     @staticmethod
-    def _resolve_repo_root(repo, corpus_paths, static_paths):
-        """Resolve a repo argument to a checkout root, accepting either the
-        full entry key (name@ref) or the bare repo name. Exact key wins
-        (corpus entries take precedence over static repo_paths); a bare name
-        resolves only when it matches exactly one entry key by its name part,
-        so ambiguous refs (helm-charts@v13 vs @v12) return None and the caller
-        raises, prompting the agent to retry with an explicit key."""
-        if repo in corpus_paths:
-            return corpus_paths[repo]
-        if repo in static_paths:
-            return static_paths[repo]
-        merged = {**static_paths, **corpus_paths}
-        matches = {k: v for k, v in merged.items() if k.split("@", 1)[0] == repo}
-        if len(matches) == 1:
-            return next(iter(matches.values()))
-        return None  # unknown, or ambiguous across multiple refs
+    def _resolve_repo_key(repo, corpus_paths, static_paths) -> str | None:
+        """Resolve a repo argument to a known key, accepting either the full
+        entry key (name@ref) or the bare repo name. An exact key wins; a bare
+        name resolves only when it matches exactly one entry key by its name
+        part, so ambiguous refs (helm-charts@v13 vs @v12) return None and the
+        caller raises, prompting the agent to retry with an explicit key."""
+        if repo in corpus_paths or repo in static_paths:
+            return repo
+        matches = [k for k in {**static_paths, **corpus_paths} if k.split("@", 1)[0] == repo]
+        return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _has_files(root) -> bool:
+        """A checkout is there. Docker creates an EMPTY directory for a missing
+        bind-mount source and a failed fetch can leave only `.git`, so neither
+        counts."""
+        try:
+            return any(not p.name.startswith(".") for p in Path(root).iterdir())
+        except OSError:
+            return False
+
+    def source_status(self) -> dict[str, bool]:
+        """{entry key: are its source files on this server}, for the entries the
+        caller may see."""
+        scope = ROLE_SCOPE.get()
+        keys, paths = self._corpus_state()
+        if keys is None:
+            paths = self.repo_paths
+        return {k: self._has_files(p) for k, p in paths.items() if scope is None or k in scope}
+
+    def has_any_source(self) -> bool:
+        return any(self.source_status().values())
+
+    def _paths_named(self, key, file_path) -> list[str]:
+        """Paths the graph knows in this repo with the same file name."""
+        base = file_path.rstrip("/").rsplit("/", 1)[-1]
+        rows = self._file_rows(
+            key, "DISTINCT file_path", "(file_path = %(base)s OR ends_with(file_path, %(suffix)s))",
+            {"base": base, "suffix": f"/{base}"}, f"file_path LIMIT {self.MAX_SAME_NAME_PATHS}")
+        return [r[0] for r in rows]
+
+    def _file_rows(self, key, columns, where, params, tail) -> list[tuple]:
+        clauses, params = [where], {**params, "key": key}
+        # A static repos.toml path is keyed by bare name, nodes by name@ref.
+        clauses.append("repo = %(key)s" if "@" in key else "splitByChar('@', repo)[1] = %(key)s")
+        active, _ = self._scoped_corpus_state()
+        if active is not None:
+            clauses.append("repo IN %(active_repos)s")
+            params["active_repos"] = active or ["__none__"]
+        return self._query_rows(
+            f"SELECT {columns} FROM {db.latest(db.qualified('kg_nodes', self.prefix))}"
+            f" WHERE {' AND '.join(clauses)} ORDER BY {tail}", parameters=params)
+
+    def _known_about(self, key, file_path, line_start, line_end) -> str:
+        """What the graph records about a file whose text is missing: its
+        entities, those nearest to the requested lines first. Appended to the
+        SourceUnavailable message, so the one failed read still moves the
+        caller forward."""
+        def outline(path):
+            # Distance to the requested range: the function that CONTAINS the
+            # range starts just before it, so nearest-first keeps it on top.
+            return self._file_rows(
+                key, "id, kind, name, line_start, summary", "file_path = %(path)s",
+                {"path": path, "a": int(line_start), "b": int(line_end)},
+                "multi_if(line_start < %(a)s, %(a)s - to_int64(line_start),"
+                " line_start > %(b)s, to_int64(line_start) - %(b)s, 0), line_start, name"
+                f" LIMIT {self.MAX_OUTLINE}")
+        try:
+            path, rows = file_path, outline(file_path)
+            if not rows:
+                paths = self._paths_named(key, file_path)
+                if not paths:
+                    return f"\n\nThe graph has no file named {file_path!r} in {key} either."
+                if len(paths) > 1:
+                    return "\n\nFiles with that name in the graph: " + ", ".join(paths)
+                path, rows = paths[0], outline(paths[0])
+        except Exception:
+            return ""  # the main message must get through regardless
+        lines = [
+            f"- {kind} {name}" + (f" (line {line})" if line else "") + f" [id: {nid}]"
+            + (f": {summary[:200]}" if summary else "")
+            for nid, kind, name, line, summary in rows
+        ]
+        more = f" (nearest {self.MAX_OUTLINE})" if len(rows) == self.MAX_OUTLINE else ""
+        return f"\n\nWhat the graph records in {path}{more}:\n" + "\n".join(lines)
 
     def read_source(self, repo, file_path, line_start, line_end):
         """Read lines [line_start, line_end] (1-indexed, inclusive) from a repo
         checkout. The returned window is capped at MAX_SOURCE_LINES lines: a
         wider request is silently truncated to line_start + MAX_SOURCE_LINES - 1,
-        it does not raise.
+        it does not raise. Raises SourceUnavailable when the repo has no
+        checkout on this server at all.
         """
         _, corpus_paths = self._scoped_corpus_state()
         scope = ROLE_SCOPE.get()
@@ -539,18 +706,26 @@ class KnowledgeGraph:
             self.repo_paths if scope is None
             else {k: p for k, p in self.repo_paths.items() if k in scope}
         )
-        root = self._resolve_repo_root(repo, corpus_paths, static_paths)
-        if root is None:
+        key = self._resolve_repo_key(repo, corpus_paths, static_paths)
+        if key is None:
             # Include the live corpus entry keys (name@ref), not just the
             # static `repo_paths` bare names, so the LLM sees the actual
             # valid keys to retry with.
             known = sorted(set(static_paths) | set(corpus_paths))
             raise ValueError(f"unknown repo {repo!r}; known: {known}")
+        root = corpus_paths.get(key) or static_paths[key]
         target = (Path(root) / file_path).resolve()
         if not target.is_relative_to(Path(root).resolve()):
             raise ValueError(f"path {file_path!r} escapes repo checkout")
         if not target.is_file():
-            raise ValueError(f"file not found in {repo}: {file_path}")
+            if not self._has_files(root):
+                raise SourceUnavailable(key, self._known_about(key, file_path, line_start, line_end))
+            try:
+                similar = self._paths_named(key, file_path)
+            except Exception:
+                similar = []
+            raise ValueError(f"file not found in {repo}: {file_path}"
+                             + (f". Files with that name: {', '.join(similar)}" if similar else ""))
         lines = target.read_text(errors="replace").splitlines(keepends=True)
         start = max(line_start, 1)
         end = min(line_end, start + self.MAX_SOURCE_LINES - 1)
