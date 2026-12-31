@@ -45,10 +45,6 @@ def upsert_graph(
     run_started_at: datetime,
     repos: set[str] | None = None,
 ) -> None:
-    if nodes:
-        client.insert(db.qualified("kg_nodes", prefix), node_rows(nodes, run_started_at), column_names=NODE_COLUMNS)
-    if edges:
-        client.insert(db.qualified("kg_edges", prefix), edge_rows(edges, run_started_at), column_names=EDGE_COLUMNS)
     if repos is None:
         # Derived from the batch: callers seeding multi-repo test data rely on
         # this. Note this means a repo whose parse yielded zero nodes/edges
@@ -56,11 +52,32 @@ def upsert_graph(
         # deleted -- ingest_repo avoids that by always passing `repos`
         # explicitly.
         repos = {n.repo for n in nodes} | {e.repo for e in edges}
+    # Later than every row of these entries here: the old rows are those before it.
+    run_started_at, run = db.next_moment(client, prefix, run_started_at, repos)
+    if nodes:
+        client.insert(db.qualified("kg_nodes", prefix), node_rows(nodes, run_started_at), column_names=NODE_COLUMNS)
+    if edges:
+        client.insert(db.qualified("kg_edges", prefix), edge_rows(edges, run_started_at), column_names=EDGE_COLUMNS)
+    if db.db_backend() == "proton":
+        # A deletion there reads which rows are old, and must see the new ones.
+        _wait_readable(client, db.qualified("kg_nodes", prefix), {n.repo for n in nodes}, run, len({n.id for n in nodes}))
+        _wait_readable(client, db.qualified("kg_edges", prefix), {e.repo for e in edges}, run,
+                       len({(e.src, e.dst, e.rel) for e in edges}))
     for repo in repos:
-        params = {"r": repo, "t": run_started_at}
-        where = "repo = %(r)s AND updated_at < %(t)s"
+        params = {"r": repo}
+        where = f"repo = %(r)s AND updated_at < {run}"
         db.delete(client, db.qualified("kg_nodes", prefix), where, params, ("id",))
         db.delete(client, db.qualified("kg_edges", prefix), where, params, ("src", "dst", "rel"))
+
+
+def _wait_readable(client, stream: str, repos: set[str], run: str, rows: int, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while rows and client.query(f"SELECT count() FROM {db.latest(stream)} WHERE has(%(r)s, repo) AND updated_at >= {run}",
+                                parameters={"r": sorted(repos)}).result_rows[0][0] < rows:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"the new rows of {stream} cannot be read after {timeout:.0f} seconds; "
+                               "the old ones are still there. Reindex the entry again")
+        time.sleep(0.2)
 
 
 def _git_sha(repo_path: Path) -> str:
@@ -185,7 +202,7 @@ def _states(client, prefix: str = "") -> dict[str, tuple[str, str, str]]:
 
 
 def _state_rows(client, prefix: str = "") -> dict[str, tuple]:
-    # `_tp_time` is set by the server, as in the log, so the two can be compared.
+    # `_tp_time` is by the server's clock, as in the log, so the two can be compared.
     return {key: rest for key, *rest in client.query(
         "SELECT entry_key, status, commit, run_id, _tp_time"
         f" FROM {db.latest(db.qualified('kg_graph_state', prefix))}").result_rows}
@@ -205,10 +222,20 @@ def _current(client, prefix: str = "") -> tuple[dict[str, dict], dict[str, tuple
 
 
 def _put_states(client, prefix: str, status: str, commits: dict[str, str | None], run_id: str) -> None:
-    now = datetime.now(timezone.utc)
+    """Later than all there is about the entry, whatever the clock says: a run
+    that was made with the clock ahead must not count for more than this one."""
+    [(now,)] = client.query("SELECT now64(3, 'UTC')").result_rows
+    before = {key: row[-1] for key, row in _state_rows(client, prefix).items()}
+    runs = {key: run["at"] for key, run in graph_runs(client, prefix).items()}
+
+    def at(key):
+        known = [t for t in (before.get(key), runs.get(key)) if t is not None]
+        return max([now.replace(tzinfo=None), *(t.replace(tzinfo=None) + timedelta(milliseconds=1) for t in known)]
+                   ).replace(tzinfo=timezone.utc)
     client.insert(db.qualified("kg_graph_state", prefix),
-                  [[key, status, commit or "", run_id, now] for key, commit in commits.items()],
-                  column_names=["entry_key", "status", "commit", "run_id", "updated_at"])
+                  [[key, status, commit or "", run_id, datetime.now(timezone.utc), at(key)]
+                   for key, commit in commits.items()],
+                  column_names=["entry_key", "status", "commit", "run_id", "updated_at", "_tp_time"])
 
 
 def mark_writing(client, prefix: str, keys, run_id: str, timeout: float = 60.0) -> None:

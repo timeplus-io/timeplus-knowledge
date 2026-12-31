@@ -169,12 +169,16 @@ def _marker_path(folder: Path) -> Path:
     return folder.with_name(folder.name + "@source.json")
 
 
-def _read_marker(folder: Path) -> dict:
+def _read_json(file: Path) -> dict:
     try:
-        data = json.loads(_marker_path(folder).read_text())
+        data = json.loads(file.read_text())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _read_marker(folder: Path) -> dict:
+    return _read_json(_marker_path(folder))
 
 
 def folder_commit(folder: Path) -> str | None:
@@ -182,7 +186,8 @@ def folder_commit(folder: Path) -> str | None:
     tab asks for every entry every few seconds). None: not known."""
     git = folder / ".git"
     if not git.exists():
-        return parse_commit(_read_marker(folder).get("commit"))
+        commit = _read_marker(folder).get("commit")
+        return parse_commit(commit) if isinstance(commit, str) else None
     try:
         head = (git / "HEAD").read_text().strip()
         if not head.startswith("ref: "):
@@ -210,14 +215,87 @@ def has_files(folder) -> bool:
 
 def source_state(cfg: RepoConfig, graph_commit: str | None) -> str:
     """missing | ok | other (files of another commit than the graph) |
-    unverified (files are there, one of the two commits is not known)."""
+    unverified (files are there, one of the two commits is not known) |
+    foreign (files that are not known to be of this entry: they are not used)."""
     folder = resolved_repo_path(cfg)
     if not has_files(folder):
         return "missing"
+    if not is_own(cfg, lambda: graph_commit):
+        return "foreign"
     on_disk = folder_commit(folder)
     if not on_disk or not graph_commit:
         return "unverified"
     return "ok" if on_disk == graph_commit else "other"
+
+
+# -- whose files they are ---------------------------------------------------
+#
+# Every checkout and every set of files from a bundle records its entry. Before
+# files are read from a folder (`read_source`, an export), `is_own` compares that
+# with the entry.
+
+def _record_path(checkout: Path) -> Path:
+    # In `.git`, so that it comes and goes with the files in one step.
+    return checkout / ".git" / "tpk-source.json"
+
+
+def record_checkout(cfg: RepoConfig, checkout: Path) -> None:
+    """Whose checkout this is. The commit goes in too: the record does not count
+    for files that something else puts there later."""
+    _record_path(checkout).write_text(json.dumps(
+        {"entry": entry_key(cfg), "github": cfg.github, "commit": folder_commit(checkout)}))
+
+
+def _origin(checkout: Path) -> str:
+    """The URL of `origin`, without starting git."""
+    try:
+        lines = (checkout / ".git" / "config").read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    here = False
+    for line in map(str.strip, lines):
+        if line.startswith("["):
+            here = line.replace(" ", "") == '[remote"origin"]'
+        elif here and (m := re.match(r"url\s*=\s*(.*)", line)):
+            return m[1].strip('"')
+    return ""
+
+
+def is_own(cfg: RepoConfig, graph_commit: Callable[[], str | None] = lambda: None, shared: bool = False,
+           named: bool = True) -> bool:
+    """Are the files in the folder of `cfg` known to be those of this entry?
+
+    A checkout from before there were records shows its repository. Where the
+    folder name fits more than one ref, or the folder is `shared`, the files
+    count at the commit of this entry's graph (`graph_commit`, asked only when
+    needed). An entry without a
+    repository whose files have no record: `named`, whether somebody has pointed
+    it at this folder."""
+    if not is_managed(cfg):
+        return True                 # a local folder somebody named
+    folder = managed_repo_path(cfg)
+    git = (folder / ".git").is_dir()
+    record = _read_json(_record_path(folder)) if git else _read_marker(folder)
+    if record.get("commit") != folder_commit(folder):
+        record = {}
+    if "entry" in record:
+        return (record["entry"], str(record.get("github")).casefold()) == (entry_key(cfg), cfg.github.casefold())
+    if git and cfg.github:
+        if not fetch.same_remote(_origin(folder), fetch.clone_url(cfg.github)):
+            return False
+    elif record:
+        if str(record.get("github", "")).casefold() != cfg.github.casefold():
+            return False
+    else:
+        return named and not cfg.github
+    try:
+        unique = not (shared or "/" in cfg.ref or "_" in cfg.ref) and folder.name in os.listdir(folder.parent)
+    except OSError:
+        unique = False
+    if unique:
+        return True
+    commit = graph_commit()
+    return bool(commit) and folder_commit(folder) == commit
 
 
 def _places(folder: Path) -> tuple[set, set]:
@@ -240,16 +318,24 @@ def _overlap(a: Path, b: Path) -> bool:
     return bool(a_own & b_all or b_own & a_all)
 
 
-def is_of_another(root: Path, target: Path) -> bool:
-    """`target`, a path under `root`, is in the checkout cache, but not in the
-    folder that `root` is, or is in: a local folder can have the cache inside."""
-    cache = _places(checkout_root())[0]
+def is_of_another(root: Path, target: Path, folders=()) -> bool:
+    """Is `target`, a path under `root`, in a folder of the checkout cache that
+    is not the one of `root`? `folders`: those of all entries."""
     chain = [target, *target.parents]
-    at = next((i for i, p in enumerate(chain) if _places(p)[0] & cache), None)
-    if at is None:
+    places = [_places(p)[0] for p in chain]
+    above = _places(root)[1]
+    for folder in folders:
+        own = _places(folder)[0]
+        if not own & above and any(own & p for p in places):
+            return True
+    cache = _places(checkout_root())[0]
+    at = next((i for i, p in enumerate(places) if p & cache), None)
+    if at is None or at < 2 or places[at - 2] & above:
         return False
-    entry_folder = chain[at - 2] if at >= 2 else target     # <cache>/<name>/<ref>
-    return not _places(entry_folder)[0] & _places(root)[1]
+    # <cache>/<name>/<folder>: one that tpk made, or somebody's own?
+    name, folder = chain[at - 1], chain[at - 2]
+    return "@" in name.name + folder.name or not (name / ".git").exists() and (
+        (folder / ".git").is_dir() or _marker_path(folder).exists())
 
 
 def is_managed(cfg: RepoConfig) -> bool:
@@ -293,16 +379,31 @@ def shared_folders(entries) -> dict[str, str]:
     return out
 
 
-def drop_unknown_files(cfg: RepoConfig, commit: str | None, shared: bool = False) -> bool:
-    """For an entry that gets a folder: remove files that are there already and
-    can be of another entry. That is so when another entry has used the folder
-    up to now (`shared`), or when the ref does not tell: `a/b` and `a_b` have
-    one folder name. Files at the commit of this entry's graph stay, whoever
-    put them there. Call under `folder_lock`."""
+def drop_foreign_files(cfg: RepoConfig, graph_commit: str | None, shared: bool = False, named: bool = True) -> bool:
+    """Before `cfg` is registered: remove files in its folder that are not known
+    to be its own (`is_own`). Call under `folder_lock`."""
     folder = managed_repo_path(cfg)
-    if not (shared or "/" in cfg.ref or "_" in cfg.ref) or not folder.exists():
-        return False
-    if commit and folder_commit(folder) == commit:
+    try:
+        # An empty one says nothing, and can be a place where something is mounted.
+        if not is_managed(cfg) or not any(folder.iterdir()) or is_own(cfg, lambda: graph_commit, shared, named):
+            return False
+    except OSError:
+        if not folder.is_symlink():
+            return False
+    try:
+        remove_folder(folder)
+    except OSError as exc:
+        raise SourcesError(f"the folder of {entry_key(cfg)} on this server has files that are not known to be its "
+                           f"own, and they cannot be removed: {exc.strerror or exc}. Nothing was changed") from exc
+    return True
+
+
+def leave_folder(cfg: RepoConfig, entries) -> bool:
+    """`cfg` goes away. A folder it shares with another entry goes with it: the
+    one that stays gets its files anew. Any other folder stays, for when the
+    entry comes back. Call under `folder_lock`."""
+    folder = managed_repo_path(cfg)
+    if not is_managed(cfg) or not folder.exists() or not shares_folder_with(cfg, entries):
         return False
     remove_folder(folder)
     return True
@@ -473,7 +574,8 @@ def _plan_one(cfg: RepoConfig, all_entries, commits: dict[str, str], shared: dic
         if cfg.github and not (folder / ".git").exists():
             # Came with a bundle itself: plain files plus a marker.
             marker = _read_marker(folder)
-            if marker.get("github") != cfg.github or marker.get("commit") != commit:
+            if marker.get("github") != cfg.github or marker.get("commit") != commit \
+                    or not is_own(cfg, lambda: commit):
                 return no("its files are not known to match the graph")
             plan = replace(plan, from_git=False)
         else:
@@ -481,6 +583,8 @@ def _plan_one(cfg: RepoConfig, all_entries, commits: dict[str, str], shared: dic
                 url = _git(folder, "config", "--get", "remote.origin.url").stdout.decode().strip()
                 if not fetch.same_remote(url, fetch.clone_url(cfg.github)):
                     return no("its folder is a checkout of another repository")
+            if not is_own(cfg, lambda: commit):
+                return no("the files in its folder are not known to be its own; fetch its source files or reindex it")
             if _git(folder, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
                 return no(f"the checkout does not have commit {commit[:12]} of its graph; reindex the entry")
         notes = []
@@ -783,15 +887,18 @@ def install(new: Path, folder: Path, marker: dict | None) -> None:
     if folder.exists() or folder.is_symlink():
         old = _sibling(folder, "old")
         os.rename(folder, old)
+    before = _read_marker(folder)
+    # First, so that it never stands beside files it is not about.
+    _marker_path(folder).unlink(missing_ok=True)
     try:
         os.rename(new, folder)
     except OSError:
         if old is not None:
             os.rename(old, folder)
+            if before:
+                _marker_path(folder).write_text(json.dumps(before))
         raise
-    if marker is None:
-        _marker_path(folder).unlink(missing_ok=True)
-    else:
+    if marker is not None:
         _marker_path(folder).write_text(json.dumps(marker))
     if old is not None:
         old.unlink() if old.is_symlink() else shutil.rmtree(old, ignore_errors=True)
@@ -799,10 +906,10 @@ def install(new: Path, folder: Path, marker: dict | None) -> None:
 
 def install_bundled(cfg: RepoConfig, new: Path, commit: str) -> None:
     folder = managed_repo_path(cfg)
-    if folder_commit(folder) == commit and (folder / ".git").exists():
+    if folder_commit(folder) == commit and (folder / ".git").exists() and is_own(cfg, lambda: commit):
         shutil.rmtree(new, ignore_errors=True)   # a full checkout of the same commit is better
         return
-    install(new, folder, {"commit": commit, "github": cfg.github, "from": "bundle"})
+    install(new, folder, {"commit": commit, "github": cfg.github, "from": "bundle", "entry": entry_key(cfg)})
 
 
 def drop_outdated(cfg: RepoConfig, commit: str | None) -> bool:
@@ -853,7 +960,8 @@ def fetch_sources(cfg: RepoConfig, commit: str, entries=(),
     check_fetchable(cfg, entries)
     key, folder = entry_key(cfg), managed_repo_path(cfg)
     with folder_lock(folder):
-        if (folder / ".git").exists() and has_files(folder) and folder_commit(folder) == commit:
+        if (folder / ".git").exists() and has_files(folder) and folder_commit(folder) == commit \
+                and is_own(cfg, lambda: commit):
             return FetchResult(key, commit, fetched=False)
         folder.parent.mkdir(parents=True, exist_ok=True)
         new = _sibling(folder, "new")
@@ -862,6 +970,7 @@ def fetch_sources(cfg: RepoConfig, commit: str, entries=(),
             if commit_now is not None and commit_now() != commit:
                 raise SourcesError(f"the graph of {key} changed while its files were fetched. "
                                    "Nothing was changed; try again")
+            record_checkout(cfg, new)
             install(new, folder, None)
         except fetch.FetchError as exc:
             raise SourcesError(f"could not fetch {key}: {exc}") from exc

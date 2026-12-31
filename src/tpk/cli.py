@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 import typer
+from timeplus_connect.driver.exceptions import DatabaseError
 
 from tpk import corpus, db
 from tpk.config import Settings, config_path, entry_key, load_llm, setting
@@ -220,12 +221,12 @@ def import_bundle(
     """Load a corpus bundle into this environment — no re-ingest."""
     from tpk import transfer
 
-    client = db.get_client(Settings.from_env())
     prefix = setting("TPK_STREAM_PREFIX", "db", "stream_prefix", "")
     entries = list(entry) if entry else None
     try:
         listed = transfer.load_manifest(src).get("entries")
-    except transfer.BadBundle as exc:
+        client = db.get_client(Settings.from_env())
+    except (transfer.BadBundle, DatabaseError) as exc:
         typer.echo(f"import failed: {exc}", err=True)
         raise typer.Exit(1)
     if replace and not entries:
@@ -243,7 +244,7 @@ def import_bundle(
                     f"bundle does not contain: {', '.join(unknown)} (it has: {', '.join(listed) or 'none'})")
     try:
         manifest = transfer.import_bundle(client, src, prefix=prefix, replace=replace, entries=entries)
-    except (transfer.BadBundle, transfer.SourcesError) as exc:
+    except (ValueError, FileNotFoundError, transfer.SourcesError) as exc:     # BadBundle is a ValueError
         typer.echo(f"import failed: {exc}", err=True)
         raise typer.Exit(1)
     for stream, info in manifest["streams"].items():

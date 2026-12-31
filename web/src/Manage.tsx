@@ -12,7 +12,7 @@ type Repo = {
   // at another commit, "unverified" = there, but a commit is not known,
   // "unfinished" = the graph is being written or a run stopped halfway,
   // "shared" = another entry has the same folder, so no files are read.
-  sources?: "missing" | "ok" | "other" | "unverified" | "unfinished" | "shared";
+  sources?: "missing" | "ok" | "other" | "unverified" | "unfinished" | "shared" | "foreign";
   shares_folder_with?: string | null;
 };
 // What an export would carry for one entry (GET /api/corpus/export/sources).
@@ -40,6 +40,7 @@ const SOURCES_LABEL: Record<string, string> = {
   missing: "no source files", ok: "source files ready",
   other: "source files of another commit", unverified: "source files, commit not verified",
   unfinished: "graph not complete: if no job is running, reindex or import again",
+  foreign: "source files not used: they are not known to be of this entry. Fetch sources, or reindex",
 };
 
 function sourcesLabel(r: Repo): string {
@@ -209,6 +210,9 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   const [importBusy, setImportBusy] = useState(false);
   // Set once the archive is uploaded: the dialog then shows how the job goes.
   const [importJob, setImportJob] = useState<string | null>(null);
+  // The import job that was there when `jobs` was asked for: a server that does
+  // not list it then has been restarted.
+  const [jobsAskedFor, setJobsAskedFor] = useState<string | null>(null);
   // Entry scope for import (#104): the bundle's manifest is read client-side
   // from the chosen archive; "selected" is only offered when it lists entries.
   const [importManifest, setImportManifest] = useState<BundleManifest | null>(null);
@@ -275,7 +279,13 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
 
   const bundleEntries: string[] = importPeek === "ok" ? (importManifest?.entries ?? []) : [];
   const onlyHere = repos.map((r) => r.entry_key).filter((k) => !bundleEntries.includes(k));
-  const importing = importJob ? jobs.find((j) => j.id === importJob) : undefined;
+  const lastImport = useRef<Job | undefined>(undefined);
+  const finished = (j?: Job) => j?.status === "ok" || j?.status === "failed";
+  // A result that was shown stays, also when the server does not know it any more.
+  const importing = !importJob ? undefined : jobs.find((j) => j.id === importJob)
+    ?? (lastImport.current?.id === importJob && finished(lastImport.current) ? lastImport.current : undefined);
+  if (importing) lastImport.current = importing;
+  const importLost = !!importJob && !importing && jobsAskedFor === importJob;
   const bundleSources = Object.entries(importManifest?.sources?.entries ?? {})
     .filter(([k]) => importScope === "all" || importSel.has(k));
 
@@ -352,12 +362,17 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
 
   const dialogOpen = useRef(false);
   dialogOpen.current = addOpen || importOpen || exportOpen || !!fetching;
+  const importJobNow = useRef<string | null>(null);
+  importJobNow.current = importJob;
   async function refresh() {
     try {
       setRepos(await api("/api/repos"));
+      const askedFor = importJobNow.current;
       setJobs(await api("/api/jobs"));
+      setJobsAskedFor(askedFor);
       setRuns((await api("/api/ingest-log?limit=50")).runs);
-      if (!dialogOpen.current) setError("");   // the poll must not wipe a dialog's error
+      // The poll must not wipe a dialog's error, but the one of a poll before it.
+      if (!dialogOpen.current || askedFor) setError("");
     } catch (e) {
       setError(String(e));
     }
@@ -370,7 +385,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   }, []);
 
   // The dialog waits for the result: ask more often than the page does.
-  const waiting = importOpen && !!importJob && importing?.status !== "ok" && importing?.status !== "failed";
+  const waiting = importOpen && !!importJob && !finished(importing) && !importLost;
   useEffect(() => {
     if (!waiting) return;
     const t = setInterval(refresh, 1000);
@@ -764,8 +779,16 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                       <div className="tk-corpus-sources-warn" data-testid="left-out">{leftOutLabel(importing.left_out)}</div>
                     )}
                   </>
+                ) : importLost ? (
+                  <div className="tk-corpus-sources-warn" data-testid="import-lost">
+                    The server was restarted during the import. If the table marks entries as "graph not
+                    complete", or entries of the bundle are missing there, run the same import again.
+                  </div>
                 ) : (
-                  <div>Importing… You can close this window; the job goes on, and the result is in the ingest history.</div>
+                  <>
+                    <div>Importing… You can close this window; the job goes on, and the result is in the ingest history.</div>
+                    {error && <div className="tk-manage-error">No answer from the server: {error}</div>}
+                  </>
                 )}
                 <div className="tk-modal-footer">
                   <button type="button" className="tk-btn" onClick={closeImport}>Close</button>

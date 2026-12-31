@@ -584,12 +584,28 @@ versions), before anything is written. Bundle files stream to/from disk, so a
 
 **Every import loads the whole bundle into throwaway streams first** and checks
 it there. A file that is damaged, or has more or fewer rows than the manifest
-says, ends the import with nothing changed. Only then are the rows copied, inside
-the engine; with `--replace` the old rows go after the new ones are in, so no
-moment is without a graph. If the engine fails during the copying, new and old
-rows are there together and the entries are marked "graph not complete": run the
-same import again. The ingest log is the last stream to be made anew, so a
-failure exactly there can cost the run history, not the graph.
+says, ends the import with nothing changed; the message says so, and that a new
+export helps. (A bundle of 0.0.9 has other numbers when an entry was indexed
+during the export.) Only then are the rows copied, inside the engine; with
+`--replace` the old rows go after the new ones are in, so no moment is without a
+graph. If the import ends during the copying (the engine fails, Ctrl-C, a killed
+process), new and old rows can be there together and the entries are marked "graph
+not complete": run the same import again. The ingest log is the last stream to be
+made anew, so a failure exactly there can cost the run history, not the graph.
+
+**One import at a time.** While an import runs, a second one into the same streams
+is refused, also from another process or host; of two that start at the same
+moment, both can be refused. Nothing is changed then: start it again. An import
+that was killed does not block for long. It is recorded in `kg_imports` with a
+count that goes up every few seconds; when that has stood still for 35 seconds,
+the next import, or the server when it starts, removes the record and the
+throwaway streams (`<prefix>imp_<id>_kg_…`) and goes on. Versions before this one
+do not record their imports. Do not run one of them at the same time. Streams they
+left behind (`<prefix>imp<id>_kg_…`, without the `_` before the id) are not removed,
+since such an import could be running: the server names them in its log when it
+starts, and `DROP STREAM` removes them. An ingest from the command line is not
+an import, and nothing stops the two from running side by side: do not index an
+entry while you import it.
 
 **An import loads only the entries that the bundle's registry (`kg_repos`)
 lists.** Rows of any other entry are left out; the command, the dialog and the job
@@ -692,6 +708,9 @@ volume the server can write to. Every role with `source:view` that covers the
 entry can then read them, as on the instance that ran the ingest. An MCP client
 may need to reconnect to see the tool.
 
+A run counts as the latest when it is the last one that was written, also after a
+run of a server whose clock was ahead.
+
 When a `tpk` from before the state of a graph was recorded (0.0.9 and older) has
 indexed an entry since, its run in the ingest log is newer than the recorded
 state. The commit of that run then counts, for a fetch and for an export.
@@ -701,10 +720,16 @@ state. The commit of that run then counts, for a fetch and for an export.
 Each entry has its own folder. `rel@a/b` and `rel@a_b` have the same folder name,
 so the second of them is refused, wherever it comes from: the Manage tab, the API,
 an import, or `repos.toml` (there it is skipped with a warning in the server log,
-and the server starts). The same goes for a local path that is the folder of
-another entry in the checkout cache, or lies inside it. A local path with the
-whole cache inside it is fine: `read_source` for it does not go into the cache. Two
-entries with a local path of their own choice may use the same one.
+and the server starts). The same goes for a local path: each entry needs its own
+folder. Two entries with a local path of their own choice may use the same one.
+
+Every checkout and every set of files from a bundle records its entry, repository
+and commit (`.git/tpk-source.json`, or `<folder>@source.json` beside plain files).
+Only files that are known to be of the entry are used; for checkouts of older
+versions their repository and commit tell. Otherwise the Manage table says "source
+files not used", and **Fetch sources** or **Reindex** gets the right ones. Files
+that were copied into the folder of a GitHub entry by hand are such a case, and
+adding or importing the entry removes them.
 
 A deployment that already has two such entries starts as before, but reads the
 source files of neither: the Manage table says "same folder on the server as …",

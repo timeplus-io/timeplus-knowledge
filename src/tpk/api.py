@@ -443,7 +443,8 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
                 "last_time": str(t) if t else None,
                 # missing | ok | other | unverified (#108), or unfinished: the
                 # graph is being written, or a run stopped halfway; or shared:
-                # another entry has the same folder, so no files are read
+                # another entry has the same folder, so no files are read; or
+                # foreign: files that are not known to be of this entry, not read
                 "sources": "shared" if key in shared else "unfinished" if key in unfinished
                 else sources.source_state(e, commits.get(key)),
                 "shares_folder_with": shared.get(key),

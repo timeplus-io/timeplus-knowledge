@@ -57,10 +57,10 @@ def add_entry(client, cfg: RepoConfig, prefix: str = "") -> None:
             raise sources.SourcesError(
                 f"{key} would use the same folder on this server as {other}. It was not added or changed. "
                 f"Delete {other} first, or use another name or ref")
-        had_folder = {entry_key(e) for e in entries if sources.is_managed(e)}
-        if sources.is_managed(cfg) and key not in had_folder and managed_repo_path(cfg).exists():
+        if managed_repo_path(cfg).exists() and not sources.is_own(
+                cfg, lambda: ingest.graph_commits(client, prefix).get(key)):
             with sources.folder_lock(managed_repo_path(cfg)):
-                sources.drop_unknown_files(cfg, ingest.graph_commits(client, prefix).get(key))
+                sources.drop_foreign_files(cfg, ingest.graph_commits(client, prefix).get(key))
         upsert_entry(client, cfg, prefix=prefix)
         deadline = time.monotonic() + 5
         while find_entry(client, cfg.name, cfg.ref, prefix=prefix) is None and time.monotonic() < deadline:
@@ -102,11 +102,8 @@ def delete_entry(
     if cfg is None:
         return False
     if sources.is_managed(cfg) and sources.shares_folder_with(cfg, entries):
-        # The folder goes with this entry; the one that stays gets its files anew.
-        folder = managed_repo_path(cfg)
-        with sources.folder_lock(folder):
-            if folder.exists():
-                sources.remove_folder(folder)
+        with sources.folder_lock(managed_repo_path(cfg)):
+            sources.leave_folder(cfg, entries)
     db.delete(client, db.qualified("kg_repos", prefix), "name = %(n)s AND ref = %(r)s",
               {"n": name, "r": ref}, ("name", "ref"))
     if purge:

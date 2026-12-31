@@ -32,14 +32,14 @@ import tarfile
 import time
 import uuid
 import zlib
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace as replace_fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from timeplus_connect.driver.exceptions import DatabaseError, OperationalError
 
-from tpk import corpus, db, ingest, sources
+from tpk import corpus, db, ingest, sources, staging
 from tpk.config import RepoConfig, config_path, entry_key, load_repos, managed_repo_path
 from tpk.sources import BadBundle, SourcesError
 
@@ -317,7 +317,6 @@ def _stage(client, src: Path, manifest: dict, stage: str) -> None:
     fmt = manifest.get("format", "Parquet")
     for stream, info in manifest["streams"].items():
         name, want = info["file"], info["rows"]
-        damaged = f"{name} is damaged or was not written completely"
         try:
             with open(src / name, "rb") as fh:
                 done = client.raw_insert(table=db.qualified(stream, stage),
@@ -334,9 +333,10 @@ def _stage(client, src: Path, manifest: dict, stage: str) -> None:
         have = read
         if not (0 < read < want or want > 0 == (src / name).stat().st_size):
             have = _wait_rows(client, stream, stage, max(read, want))
-        if have < max(read, want):
-            raise BadBundle(f"{damaged}: {MANIFEST_NAME} says {want} rows, and {have} can be loaded. "
-                            "Nothing here was changed")
+        if not read <= have == want:
+            raise BadBundle(f"{name} does not fit {MANIFEST_NAME}, which says {want} rows: {have} can be loaded. "
+                            "The file is damaged, or the corpus was changed while it was exported. "
+                            "Nothing here was changed. Export the bundle again")
 
 
 def _read_registry(client, prefix: str, entries=None) -> list[RepoConfig]:
@@ -376,6 +376,20 @@ def _checked_entries(rows: list[RepoConfig], known: dict[str, Path]) -> list[Rep
     return out
 
 
+@contextmanager
+def _engine_errors_explained():
+    """For the person who started the import: what the engine said, and what now."""
+    try:
+        yield
+    except DatabaseError as exc:
+        lines = [ln.strip() for ln in str(exc).splitlines() if ln.strip()] or [type(exc).__name__]
+        why = next((ln for ln in lines if "DB::" in ln), lines[0])[:300]
+        said = "does not answer" if isinstance(exc, OperationalError) else "ended the import with an error"
+        raise SourcesError(f"the engine {said}: {why}. Entries that are now marked \"graph not complete\" are "
+                           "completed by the same import; if there are none, nothing was changed") from exc
+
+
+@_engine_errors_explained()
 def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
                   entries=None) -> dict:
     """Load a bundle into the current environment. Runs `ensure_schema` first
@@ -396,6 +410,8 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
 
     Only entries of the bundle's registry are loaded. `left_out` in the result
     is {entry key: rows} of a whole load for the others.
+
+    Only one import at a time (`staging.ImportRun`); a second one is refused.
 
     The bundle is untrusted. All of it is loaded into staging streams under a
     throwaway prefix and checked there, and its source files are checked in full
@@ -430,11 +446,24 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
                 f"schema mismatch between the bundle and this deployment")
 
     selected = None if entries is None else sorted(set(entries))
-    stage = f"{prefix}imp{uuid.uuid4().hex[:8]}_"
+    with staging.ImportRun(client, prefix) as run:
+        loaded, done, kept_private, left_out = _import(client, src, manifest, prefix, replace, selected, section, run)
+    # Report what was actually copied, not the bundle's totals: a job or CLI
+    # run that loaded one entry of a ten-entry bundle should say so.
+    out = dict(manifest, loaded_sources=done, kept_private=kept_private, left_out=left_out)
+    if selected is not None:
+        out["loaded_entries"] = selected
+    out["streams"] = {stream: dict(info, rows=loaded[stream]) for stream, info in streams.items()}
+    return out
+
+
+def _import(client, src: Path, manifest: dict, prefix: str, replace: bool, selected, section: dict,
+            run: staging.ImportRun):
+    """(rows per stream, entries that got files, kept private, left out)"""
+    streams, stage = manifest["streams"], run.stage
     staged_files: dict[str, Path] = {}
     run_id = f"import-{uuid.uuid4().hex[:8]}"
     locks = ExitStack()
-    db.ensure_graph_streams(client, stage)
     try:
         _stage(client, src, manifest, stage)
         registry = _checked_entries(_read_registry(client, stage, selected),
@@ -472,8 +501,10 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
             if other := sources.shares_folder_with(cfg, [*others, *registry]):
                 raise BadBundle(f"{entry_key(cfg)} and {other} would use the same folder on this server. "
                                 "Import only one of them, or delete the one that is here first")
-        for cfg in own:
-            locks.enter_context(sources.folder_lock(managed_repo_path(cfg)))
+        leaving = [e for e in here if everything and entry_key(e) not in loaded_keys
+                   and sources.is_managed(e) and sources.shares_folder_with(e, here)]
+        for folder in sorted({managed_repo_path(c) for c in [*own, *leaving]}):
+            locks.enter_context(sources.folder_lock(folder))
         staged_files = sources.stage_sources(
             src / sources.SOURCES_FILE, section,
             {entry_key(c): managed_repo_path(c) for c in wanted}) if wanted else {}
@@ -483,10 +514,16 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
             changing = set(loaded_keys)
             if everything:
                 changing |= {entry_key(e) for e in here}
-        # Entries that had no folder here, or one that another entry used too.
+        run.check()
+        # Before an entry is registered, its folder has no files but its own.
+        for cfg in leaving:
+            sources.leave_folder(cfg, here)
         shared = sources.shared_folders(here)
-        had_folder = {entry_key(e) for e in here if sources.is_managed(e)}
-        moving_in = [c for c in own if entry_key(c) not in had_folder or entry_key(c) in shared]
+        named = {entry_key(e) for e in here if not e.github and sources.is_managed(e)}
+        commits_here = ingest.graph_commits(client, prefix)
+        for cfg in own:
+            key = entry_key(cfg)
+            sources.drop_foreign_files(cfg, commits_here.get(key), key in shared, named=key in named)
         ingest.mark_writing(client, prefix, changing, run_id)
         # Before the rows: an entry that is private in the bundle must be so
         # here when they can be read.
@@ -494,10 +531,7 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
             if entry_key(cfg) in kept_private:
                 cfg = replace_fields(cfg, visibility="internal")
             corpus.upsert_entry(client, cfg, prefix=prefix)
-        loaded = _switch(client, manifest, stage, prefix, sorted(loaded_keys), replace, everything)
-        for cfg in moving_in:
-            if entry_key(cfg) not in staged_files:
-                sources.drop_unknown_files(cfg, bundle_commits.get(entry_key(cfg)), entry_key(cfg) in shared)
+        loaded = _switch(client, manifest, run, prefix, sorted(loaded_keys), replace, everything)
         _record_loaded_runs(client, prefix, registry, bundle_runs, here_before)
         ingest.mark_ok(client, prefix, {k: bundle_commits.get(k) for k in changing & loaded_keys}, run_id)
         ingest.forget_state(client, prefix, changing - loaded_keys)
@@ -506,14 +540,7 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
     finally:
         sources.discard(staged_files)
         locks.close()
-        db.drop_graph_streams(client, stage)
-    # Report what was actually copied, not the bundle's totals: a job or CLI
-    # run that loaded one entry of a ten-entry bundle should say so.
-    out = dict(manifest, loaded_sources=done, kept_private=kept_private, left_out=left_out)
-    if selected is not None:
-        out["loaded_entries"] = selected
-    out["streams"] = {stream: dict(info, rows=loaded[stream]) for stream, info in streams.items()}
-    return out
+    return loaded, done, kept_private, left_out
 
 
 def _install_sources(registry, commits: dict, staged_files: dict[str, Path]) -> list[str]:
@@ -628,7 +655,7 @@ def _record_loaded_runs(client, prefix: str, registry, bundle_runs: dict, before
                           column_names=["repo", "run_id", "nodes", "edges", "git_sha", "status"])
 
 
-def _switch(client, manifest: dict, stage: str, prefix: str, keys: list[str], replace: bool,
+def _switch(client, manifest: dict, run: staging.ImportRun, prefix: str, keys: list[str], replace: bool,
             everything: bool) -> dict[str, int]:
     """Copy the staged rows of the entries `keys` into the targets, engine-side.
     Returns the number of rows per stream.
@@ -637,15 +664,21 @@ def _switch(client, manifest: dict, stage: str, prefix: str, keys: list[str], re
     that the bundle does not have, or (`everything`) of all entries. So at no
     point is a graph missing; if the engine fails in between, new and old rows
     are there together, the entries stay "writing" and the same import
-    completes them. New rows can be read, and a DELETE is carried out (and reads
-    the staged rows), a moment after the engine has answered: each step waits for
-    the one before it. The ingest log has no DELETE: a whole replace has to make it
-    anew. It comes last, when the graph is complete."""
-    streams = manifest["streams"]
+    completes them.
+
+    The new rows of the graph all get one `updated_at`, later than any here, and
+    the old ones are those before it. The engine carries out a DELETE a moment after it has
+    answered, and tries for ever if it cannot: so the condition must not need
+    anything besides the row itself, least of all a staging stream. Then it does
+    not matter where the wait for it ends. New rows can be read a moment later
+    too: each step waits for the one before it. The ingest log has no DELETE: a
+    whole replace has to make it anew. It comes last, when the graph is complete."""
+    streams, stage = manifest["streams"], run.stage
     loaded = {"kg_repos": len(keys)}
 
-    def copy(stream: str, column=lambda c: c) -> None:
-        cols = streams[stream]["columns"]
+    def copy(stream: str, column=lambda c: c, more=()) -> None:
+        run.check()
+        cols = [*(c for c in streams[stream]["columns"] if c not in more), *more]
         where, params = _entry_filter(stream, keys)
         client.command(
             f"INSERT INTO {db.qualified(stream, prefix)} ({', '.join(cols)}) "
@@ -654,33 +687,31 @@ def _switch(client, manifest: dict, stage: str, prefix: str, keys: list[str], re
             f"SELECT count() FROM {_staged(stream, stage)}{where}", parameters=params).result_rows[0][0])
 
     def delete(stream: str, old: str, params: dict, pk: tuple[str, ...]) -> None:
+        run.check()
         target = db.qualified(stream, prefix)
         db.delete(client, target, old, params, pk)
-        _wait_none(client, f"{db.latest(target)} WHERE {old}", params, f"deleted the old rows of {stream}")
+        _wait_until(client, f"SELECT count() = 0 FROM {db.latest(target)} WHERE {old}", params,
+                    f"deleted the old rows of {stream}")
 
     graph = [s for s in _GRAPH_KEYS if s in streams]
+    now = db.next_moment(client, prefix)[1] if graph else ""
     for stream in graph:
-        copy(stream)
+        copy(stream, lambda c: now if c == "updated_at" else c, more=("updated_at",))
     for stream in graph:
-        pk = ", ".join(_GRAPH_KEYS[stream])
-        where, params = _entry_filter(stream, keys)
-        _wait_none(client, f"{_staged(stream, stage)}{where} AND ({pk}) NOT IN "
-                           f"(SELECT {pk} FROM {db.latest(db.qualified(stream, prefix))})",
-                   params, f"stored the new rows of {stream}")
+        _wait_until(client, f"SELECT count() >= {loaded[stream]} FROM {db.latest(db.qualified(stream, prefix))}"
+                            f" WHERE updated_at >= {now}", {}, f"stored the new rows of {stream}")
     if replace:
         for stream in graph:
-            pk = _GRAPH_KEYS[stream]
-            where, params = _entry_filter(stream, keys)
-            old = f"({', '.join(pk)}) NOT IN (SELECT {', '.join(pk)} FROM {_staged(stream, stage)}{where})"
-            if not everything:
-                old = f"{where.removeprefix(' WHERE ')} AND {old}"
-            delete(stream, old, params, pk)
+            where, params = ("", {}) if everything else _entry_filter(stream, keys)
+            delete(stream, f"{where.removeprefix(' WHERE ')}{' AND ' if where else ''}updated_at < {now}",
+                   params, _GRAPH_KEYS[stream])
     if everything:
         where, params = _entry_filter("kg_repos", keys)
         delete("kg_repos", f"NOT ({where.removeprefix(' WHERE ')})", params, ("name", "ref"))
     if "kg_ingest_log" in streams:
         loaded["kg_ingest_log"] = 0
         if graph:           # else its runs are not those of the graph that is here
+            run.check()
             if everything:
                 client.command(f"DROP STREAM IF EXISTS {db.qualified('kg_ingest_log', prefix)}")
                 db.ensure_graph_streams(client, prefix)
@@ -688,10 +719,10 @@ def _switch(client, manifest: dict, stage: str, prefix: str, keys: list[str], re
     return loaded
 
 
-def _wait_none(client, rows: str, params: dict, what: str, timeout: float = 300.0) -> None:
-    """Wait until `rows` (what follows FROM) selects nothing any more."""
+def _wait_until(client, query: str, params: dict, what: str, timeout: float = 300.0) -> None:
+    """Wait until `query` answers yes."""
     deadline = time.monotonic() + timeout
-    while client.query(f"SELECT count() FROM {rows}", parameters=params).result_rows[0][0]:
+    while not client.query(query, parameters=params).result_rows[0][0]:
         if time.monotonic() > deadline:
             raise SourcesError(f"the engine has not {what} in {timeout:.0f} seconds. The entries are not "
                                "complete; run the same import again")

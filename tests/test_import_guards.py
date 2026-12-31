@@ -15,7 +15,7 @@ from test_source_transfer import (  # noqa: F401  (fixture)
     PRIV, PUB, SLASH, UNDER, _edit, _old_transfer, _until, w,
 )
 from test_sources_api import _job, api, cli  # noqa: F401  (fixture)
-from tpk import corpus, db, ingest, sources, transfer
+from tpk import corpus, db, ingest, sources, staging, transfer
 from tpk.config import RepoConfig, Settings, entry_key, managed_repo_path
 from tpk.model import EDGE_COLUMNS, NODE_COLUMNS, Edge, Node, edge_rows, node_rows
 from tpk.sources import SourcesError
@@ -26,6 +26,12 @@ pytestmark = requires_timeplus
 
 STREAMS = {"kg_nodes": "id, repo, name, summary", "kg_edges": "src, dst, rel, repo, confidence",
            "kg_repos": "name, ref, visibility, description", "kg_ingest_log": "repo, run_id, git_sha, status"}
+
+
+@pytest.fixture(autouse=True)
+def _quick_signs_of_life(monkeypatch):
+    for name, seconds in (("BEAT", 0.3), ("STOP_AFTER", 5.0), ("WATCH", 2.5)):
+        monkeypatch.setattr(staging, name, seconds)
 
 
 def _rows(w, prefix, stream):  # noqa: F811
@@ -100,17 +106,22 @@ def test_a_damaged_file_changes_nothing(w, target, stream, fmt):  # noqa: F811
     assert _until(lambda: _rows(w, target, "kg_nodes") == _rows(w, w.prefix, "kg_nodes"))
 
 
-def test_a_file_with_fewer_rows_than_announced_changes_nothing(w, target):  # noqa: F811
+@pytest.mark.parametrize("more", [1, -1])
+def test_a_file_with_other_rows_than_announced_changes_nothing(w, target, more, monkeypatch):  # noqa: F811
+    """One more or less is also what an entry that was written during an export
+    of 0.0.9 leaves behind: exporting again helps."""
+    real = transfer._wait_rows
+    monkeypatch.setattr(transfer, "_wait_rows", lambda *a: real(*a, timeout=3))
     out, _ = w.export(include_sources=False)
     for stream in STREAMS:
-        _edit(out, lambda m: m["streams"][stream].update(rows=m["streams"][stream]["rows"] + 1))
-        _unchanged(w, out, "says", replace=True)
-        _edit(out, lambda m: m["streams"][stream].update(rows=m["streams"][stream]["rows"] - 1))
+        _edit(out, lambda m: m["streams"][stream].update(rows=m["streams"][stream]["rows"] + more))
+        assert "Export the bundle again" in _unchanged(w, out, "says", replace=True)
+        _edit(out, lambda m: m["streams"][stream].update(rows=m["streams"][stream]["rows"] - more))
+    w.imported(out, replace=True)
 
 
 def test_all_rows_of_a_file_are_seen_by_the_checks(w, target):  # noqa: F811
     """The number in the manifest does not decide how long to wait for them."""
-    _graph(w, w.prefix, "docs@v1", ["own1", "docs9"])
     out, _ = w.export(include_sources=False)
     held = {s: i["rows"] for s, i in transfer.load_manifest(out)["streams"].items()}
     _edit(out, lambda m: [i.update(rows=0) for i in m["streams"].values()])
@@ -120,8 +131,10 @@ def test_all_rows_of_a_file_are_seen_by_the_checks(w, target):  # noqa: F811
         waited[stream] = want
         return real(client, stream, prefix, want, **k)
     w.mp.setattr(transfer, "_wait_rows", wait)
-    _unchanged(w, out, "own@v1")
-    assert waited == held and all(held.values())
+    for stream in STREAMS:
+        _unchanged(w, out, f"{stream}.native does not fit")
+        assert waited[stream] == held[stream] > 0
+        _edit(out, lambda m: m["streams"][stream].update(rows=held[stream]))
 
 
 @pytest.mark.parametrize("kw", WAYS)
@@ -138,7 +151,8 @@ def test_the_graph_is_there_at_every_step_of_the_switch(w, target, kw):  # noqa:
                 return getattr(w.client, name)
 
             def _step(self, real, table, *a, **k):
-                if f"default.{w.new_prefix}kg_" in str(table) and f"{w.new_prefix}imp" not in str(table).split("SELECT")[0]:
+                if f"default.{w.new_prefix}kg_" in str(table) and "kg_imports" not in str(table) \
+                        and f"{w.new_prefix}imp" not in str(table).split("SELECT")[0]:
                     if len(calls) == n:
                         raise RuntimeError("the engine is gone")
                     calls.append(str(table)[:60])
@@ -213,14 +227,14 @@ def test_each_step_of_the_switch_waits_for_the_one_before(w, target, kw, monkeyp
 
 def test_an_engine_that_does_not_delete_leaves_the_entries_incomplete(w, target, monkeypatch):  # noqa: F811
     out, _ = w.export(include_sources=False)
-    real = transfer._wait_none
-    monkeypatch.setattr(transfer, "_wait_none", lambda *a: real(*a, timeout=0.5))
+    real, delete = transfer._wait_until, db.delete
+    monkeypatch.setattr(transfer, "_wait_until", lambda *a: real(*a, timeout=2))
     with monkeypatch.context() as mp:
-        mp.setattr(db, "delete", lambda *a: None)
+        mp.setattr(db, "delete", lambda c, stream, *a: None if "kg_nodes" in stream else delete(c, stream, *a))
         with pytest.raises(SourcesError, match="run the same import again"):
             w.imported(out, replace=True)
     assert KEY in ingest.unfinished(w.client, target)
-    monkeypatch.setattr(transfer, "_wait_none", real)
+    monkeypatch.setattr(transfer, "_wait_until", real)
     w.imported(out, replace=True)
     assert not ingest.unfinished(w.client, target)
     assert "docs_old" not in str(_rows(w, target, "kg_nodes"))
@@ -438,7 +452,7 @@ def test_a_local_path_in_the_folder_of_an_entry_is_refused(api, w):  # noqa: F81
     assert _post(api, RepoConfig(name="loc2", path=own)).status_code == 200
 
 
-def test_a_local_folder_with_the_checkouts_in_it_does_not_reach_them(w):  # noqa: F811
+def test_each_entry_reads_the_files_of_its_own_folder(w):  # noqa: F811
     folder = managed_repo_path(PUB)
     (w.tmp / "own.py").write_text("own text\n")
     for name, path in (("above", w.tmp), ("cache", folder.parent.parent), ("name", folder.parent)):
@@ -450,6 +464,10 @@ def test_a_local_folder_with_the_checkouts_in_it_does_not_reach_them(w):  # noqa
     for name, root in (("above", w.tmp), ("cache", folder.parent.parent), ("name", folder.parent)):
         with pytest.raises(ValueError, match="folder of another entry"):
             kg.read_source(name, str((folder / "guide.md").relative_to(root)), 1, 5)
+    # The same when the one above is a checkout itself.
+    (folder.parent / ".git").mkdir()
+    with pytest.raises(ValueError, match="folder of another entry"):
+        kg.read_source("name", str((folder / "guide.md").relative_to(folder.parent)), 1, 5)
 
 
 def _toml(w, *cfgs):  # noqa: F811
@@ -493,7 +511,7 @@ def pair(w):  # noqa: F811
     return w
 
 
-def test_files_of_a_folder_two_entries_use_are_not_read(pair, monkeypatch):
+def test_two_entries_with_one_folder_answer_from_the_graph(pair, monkeypatch):
     from tpk import server
     kg = pair.kg(pair.prefix)
     for key in ("rel@a/b", "rel@a_b"):
@@ -550,7 +568,7 @@ def _leftover(w):  # noqa: F811
     return sha
 
 
-def test_a_new_entry_does_not_take_over_files_of_another(api, w):  # noqa: F811
+def test_a_new_entry_starts_with_a_folder_of_its_own(api, w):  # noqa: F811
     _leftover(w)
     assert _post(api, UNDER).status_code == 200
     assert _until(lambda: "rel@a_b" in w.entries())
@@ -566,7 +584,7 @@ def test_a_new_entry_keeps_files_at_the_commit_of_its_graph(api, w):  # noqa: F8
 
 
 @pytest.mark.parametrize("kw", [{}, {"replace": True}])
-def test_an_imported_entry_does_not_take_over_files_of_another(w, kw):  # noqa: F811
+def test_an_imported_entry_starts_with_a_folder_of_its_own(w, kw):  # noqa: F811
     corpus.upsert_entry(w.client, UNDER, prefix=w.prefix)
     _graph(w, w.prefix, "rel@a_b", ["rel1"])
     assert _until(lambda: "rel@a_b" in w.entries())

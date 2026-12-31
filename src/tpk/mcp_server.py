@@ -172,7 +172,8 @@ def main() -> None:
     prefix = settings.stream_prefix
     corpus.seed_from_toml(client, REPOS_TOML, prefix=prefix)
     repos = load_repos(REPOS_TOML)
-    kg = KnowledgeGraph(db.get_bounded_client(settings), stream_prefix=prefix, repo_paths=resolved_repo_paths(repos))
+    kg = KnowledgeGraph(db.get_bounded_client(settings), stream_prefix=prefix, repo_paths=resolved_repo_paths(repos),
+                        repos=repos)
     build_server(kg).run()  # stdio transport
 
 
