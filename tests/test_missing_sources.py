@@ -6,9 +6,9 @@ may hang."""
 import asyncio
 import threading
 import time
-from pathlib import Path
 
 import pytest
+from mcp import Client
 
 from conftest import requires_timeplus
 from tpk import tools as tools_mod
@@ -182,9 +182,17 @@ def test_agent_offers_read_source_only_when_there_is_something_to_read(
 
 # -- MCP ---------------------------------------------------------------------
 
+def _listed(server):
+    """What a connected client is offered (over an in-memory transport)."""
+    async def ask():
+        async with Client(server) as client:
+            return (await client.list_tools()).tools
+    return asyncio.run(ask())
+
+
 def test_mcp_lists_read_source_only_when_there_is_something_to_read(tmp_path):
     def listed(kg):
-        return {t.name: t for t in asyncio.run(build_server(kg).list_tools())}
+        return {t.name: t for t in _listed(build_server(kg))}
 
     without = listed(_kg(docs_main=tmp_path / "absent"))
     assert "read_source" not in without
@@ -203,7 +211,7 @@ def test_mcp_client_with_a_cached_tool_list_gets_an_answer_not_an_error(tmp_path
 def test_mcp_tools_are_marked_read_only(tmp_path):
     """Lets a client that trusts the hint skip a human approval per call."""
     (tmp_path / "a.md").write_text("x\n")
-    listed = asyncio.run(build_server(_kg(docs_main=tmp_path)).list_tools())
+    listed = _listed(build_server(_kg(docs_main=tmp_path)))
     assert len(listed) == 6 and all(t.annotations.read_only_hint for t in listed)
 
 
@@ -232,11 +240,10 @@ def hanging(monkeypatch):
 def test_agent_tool_call_ends_at_the_time_limit(hanging):
     kg, client = hanging
     tools = {t.name: t for t in build_agent_tools(kg)}
-    for _ in range(2):  # the second call waits for the lock the first one holds
-        started = time.monotonic()
-        out = tools["get_entity"].invoke({"entity_id": "x"})
-        assert time.monotonic() - started < 3
-        assert "TOOL_ERROR" in out and "0.5" in out
+    started = time.monotonic()
+    out = tools["get_entity"].invoke({"entity_id": "x"})
+    assert time.monotonic() - started < 3
+    assert "TOOL_ERROR" in out and "0.5" in out
     assert client.calls == 1
     assert client.settings["max_execution_time"] >= 1  # the engine stops working on it too
 

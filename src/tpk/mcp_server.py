@@ -10,12 +10,12 @@ import sys
 import anyio.to_thread
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver import MCPServer as FastMCP
-from mcp.types import ToolAnnotations
+from mcp.types import ListToolsResult, ToolAnnotations
 
 from tpk import corpus, db
 from tpk.config import Settings, config_path, load_repos
 from tpk.config import repo_paths as resolved_repo_paths
-from tpk.tools import KnowledgeGraph, SourceUnavailable, can_read_source, run_with_deadline
+from tpk.tools import KnowledgeGraph, SourceUnavailable, run_with_deadline
 from tpk.version import get_version
 
 REPOS_TOML = config_path()
@@ -35,13 +35,24 @@ NO_SOURCES_NOTE = (
 class GraphMCP(FastMCP):
     """Offers read_source only while there is something to read (#106)."""
 
-    def __init__(self, kg, *args, **kwargs):
+    def __init__(self, kg, guard, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._kg = kg
+        self._kg, self._guard = kg, guard
 
-    async def list_tools(self):
+    async def _handle_list_tools(self, ctx, params):
+        """A client's request. Through the guard, like a tool call: which
+        files there are to read depends on the caller's role."""
+        try:
+            readable = await self._guard(ctx, self._kg.has_any_source, tool="tools/list")
+        except Exception:
+            # Unknown: offer the tool, it explains itself. An unanswered
+            # lookup must not cost the client its whole tool list.
+            readable = True
+        return ListToolsResult(tools=await self._offered(readable))
+
+    async def _offered(self, readable: bool):
         tools = await super().list_tools()
-        if await anyio.to_thread.run_sync(can_read_source, self._kg):
+        if readable:
             return tools
         return [
             t.model_copy(update={"description": t.description + NO_SOURCES_NOTE})
@@ -63,7 +74,7 @@ def build_server(kg, guard=None) -> FastMCP:
     mcp_http.make_guard(), which applies the caller's role scope and the
     source:view gate (#74)."""
     run = guard or _unguarded
-    server = GraphMCP(kg, "timeplus-knowledge", version=get_version()[0])
+    server = GraphMCP(kg, run, "timeplus-knowledge", version=get_version()[0])
 
     @server.tool(annotations=READ_ONLY)
     async def search_entities(ctx: Context, query: str, kinds: list[str] | None = None,
@@ -161,7 +172,7 @@ def main() -> None:
     prefix = settings.stream_prefix
     corpus.seed_from_toml(client, REPOS_TOML, prefix=prefix)
     repos = load_repos(REPOS_TOML)
-    kg = KnowledgeGraph(db.get_graph_client(settings), stream_prefix=prefix, repo_paths=resolved_repo_paths(repos))
+    kg = KnowledgeGraph(db.get_bounded_client(settings), stream_prefix=prefix, repo_paths=resolved_repo_paths(repos))
     build_server(kg).run()  # stdio transport
 
 

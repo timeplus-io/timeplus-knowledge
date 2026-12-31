@@ -506,6 +506,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
 from tpk.config import setting
+from tpk.limits import ToolTimeout, run_with_deadline
 
 
 def _session_ttl() -> int:
@@ -586,7 +587,7 @@ class AuthLayer:
         from tpk import db
         from tpk.config import Settings
 
-        return db.get_client(Settings.from_env())
+        return db.get_bounded_client(Settings.from_env())
 
     @staticmethod
     def _anonymous_if_allowed(authorization: str | None) -> User | None:
@@ -603,10 +604,14 @@ class AuthLayer:
         token = authorization.removeprefix("Bearer ")
         if not token:
             raise HTTPException(401, "missing bearer token")
-        try:
+
+        def lookup():
             client = self._client()
             username = get_session(client, token, prefix=self.prefix)
-            user = get_user(client, username, prefix=self.prefix) if username else None
+            return get_user(client, username, prefix=self.prefix) if username else None
+
+        try:
+            user = run_with_deadline(lookup)
         except HTTPException:
             raise
         except Exception:
@@ -634,11 +639,15 @@ class AuthLayer:
     def effective_caps(self, user: User) -> set[str]:
         """Resolve a user's effective capabilities, reading their role from
         the store for non-admins. Fails closed (empty set) if the role is
-        unreadable."""
+        unreadable; a store that does not answer in time is a 503, not a
+        missing right."""
         if user.role in (ROLE_ADMIN, ROLE_ANONYMOUS):
             return effective_capabilities(user, None)
         try:
-            role = get_role(self._client(), user.role, prefix=self.prefix)
+            role = run_with_deadline(
+                lambda: get_role(self._client(), user.role, prefix=self.prefix))
+        except ToolTimeout:
+            raise HTTPException(503, "auth store unavailable")
         except Exception:
             role = None
         return effective_capabilities(user, role)

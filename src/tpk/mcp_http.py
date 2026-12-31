@@ -106,7 +106,9 @@ def make_guard(auth, prefix: str = ""):
     thread that runs the KG query."""
 
     async def guard(ctx, fn, *, tool: str, needs_source: bool = False):
-        state = ctx.request_context.request.scope.get("state", {})
+        # A tool call's Context wraps the request context tools/list gets.
+        request = getattr(ctx, "request_context", ctx).request
+        state = request.scope.get("state", {})
         user = state.get("tpk_user")
         if user is None:  # unreachable behind McpAuth; fail closed anyway
             raise PermissionError("unauthenticated")

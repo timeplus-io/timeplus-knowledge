@@ -3,7 +3,6 @@
 import contextlib
 import json
 import logging
-import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -126,39 +125,24 @@ def _build_kg_and_repos(prefix: str = ""):
     db.ensure_schema(client, prefix)
     corpus.seed_from_toml(client, REPOS_TOML, prefix=prefix)
     kg = KnowledgeGraph(
-        db.get_graph_client(settings),
+        db.get_bounded_client(settings),
         stream_prefix=prefix,
         repo_paths=resolved_repo_paths(repos),
     )
     return kg, repos
 
 
-def _build_production_agent(kg, repos, prefix: str = ""):
-    from tpk import corpus, db
+def _build_production_agent(kg, repos):
     from tpk.agent import build_agent
-    from tpk.config import AgentConfig, Settings
+    from tpk.config import AgentConfig
 
-    # Separate client for the live corpus provider: it is called from the
-    # async worker thread pool on every chat turn, and sharing the
-    # KnowledgeGraph's client across threads causes concurrent-session
-    # errors against Timeplus. But this second client is itself shared
-    # across concurrent /chat requests (one agent, cached for the app's
-    # lifetime) and timeplus_connect forbids concurrent queries within one
-    # session -- so its own access must be serialized too, the same way
-    # KnowledgeGraph._query_rows serializes access to `kg.client` (see
-    # tools.py:57-61).
-    provider_client = db.get_client(Settings.from_env())
-    provider_lock = threading.Lock()
-
-    def _live_corpus():
-        with provider_lock:
-            return [e for e in corpus.list_entries(provider_client, prefix=prefix) if e.enabled]
-
+    # Through the graph's own connection: it is serialized there, and covered
+    # by the time limit of the chat step (limits.run_with_deadline).
     return build_agent(
         kg,
         AgentConfig.from_env(),
         repos,
-        corpus_provider=_live_corpus,
+        corpus_provider=lambda: [e for e in kg.corpus_entries() if e.enabled],
     )
 
 
@@ -229,7 +213,7 @@ def create_app(
 
     def _agent():
         if state["agent"] is None:
-            state["agent"] = _build_production_agent(kg, repos_for_agent, stream_prefix)
+            state["agent"] = _build_production_agent(kg, repos_for_agent)
         return state["agent"]
 
     @app.get("/healthz")

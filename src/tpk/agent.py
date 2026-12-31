@@ -5,12 +5,13 @@ import asyncio
 import os
 
 from langchain_anthropic import ChatAnthropic
+from langchain_core.runnables import RunnableLambda
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 
 from tpk.agent_tools import build_agent_tools
 from tpk.config import AgentConfig, RepoConfig, entry_key
-from tpk.tools import ROLE_SCOPE, can_read_source, run_with_deadline
+from tpk.tools import ROLE_SCOPE, ToolTimeout, run_with_deadline
 
 _PLACEHOLDER_KEY = "placeholder-gateway-key"
 
@@ -258,26 +259,27 @@ def build_agent(
 ):
     chat_model = model if model is not None else build_chat_model(cfg)
     tools = build_agent_tools(kg)
-    prompt_for = live_prompt(repos, corpus_provider or (lambda: repos), kg)
+    step_context = live_context(repos, corpus_provider or (lambda: repos), kg)
 
-    # Both hooks query the database, so they run in a worker thread: on the
-    # event loop a slow query would freeze every other request.
-    async def prompt(state):
-        return await asyncio.to_thread(prompt_for, state)
+    async def model_for_step(state, runtime):
+        """The model with this step's system prompt and tools. read_source is
+        not offered when the caller can reach no source files: a model that
+        sees the tool keeps trying other paths (#106). The tool node still
+        knows it, so a call made anyway gets its clear answer."""
+        # In a worker thread: on the event loop a slow query would freeze
+        # every other request.
+        prompt, readable = await asyncio.to_thread(step_context)
+        offered = [t for t in tools if readable or t.name != "read_source"]
+        system = {"role": "system", "content": prompt}
+        return RunnableLambda(lambda messages: [system, *messages]) | chat_model.bind_tools(offered)
 
-    async def model_for_turn(state, runtime):
-        """Do not offer read_source when the caller can reach no source files:
-        a model that sees the tool keeps trying other paths (#106). The tool
-        node still knows it, so a call made anyway gets its clear answer."""
-        readable = await asyncio.to_thread(can_read_source, kg)
-        return chat_model.bind_tools([t for t in tools if readable or t.name != "read_source"])
-
-    return create_react_agent(model_for_turn, tools, prompt=prompt)
+    return create_react_agent(model_for_step, tools)
 
 
-def live_prompt(repos, corpus_provider, kg=None):
-    """Per-turn prompt builder. `repos` seeds the fallback corpus: if
-    `corpus_provider()` raises (e.g. a transient DB failure), the turn must
+def live_context(repos, corpus_provider, kg=None):
+    """Returns a function giving (system prompt, may read_source be offered)
+    for one model step. `repos` seeds the fallback corpus: if
+    `corpus_provider()` fails (e.g. a transient DB failure), the turn must
     still get a usable prompt instead of the chat dying with an error event.
     Mirrors the degrade-gracefully pattern in tools.py's
     KnowledgeGraph._corpus_state.
@@ -287,21 +289,35 @@ def live_prompt(repos, corpus_provider, kg=None):
     so the prompt never advertises entries the tools cannot reach."""
     last_good_repos = repos
 
-    def _prompt(state):
+    def lookups():
         nonlocal last_good_repos
         try:
-            last_good_repos = run_with_deadline(corpus_provider)
+            last_good_repos = corpus_provider()
+        except ToolTimeout:
+            raise
         except Exception:
             pass  # keep serving the last successful (or seed) corpus
+        try:
+            return kg.source_status()
+        except ToolTimeout:
+            raise
+        except Exception:
+            return None
+
+    def context():
+        # One limit for everything the step looks up, queueing included: the
+        # user is waiting, and the last known corpus is a fine substitute.
+        try:
+            sources = run_with_deadline(lookups, wait=0)
+        except ToolTimeout:
+            sources = None
         entries = (list(last_good_repos.values()) if isinstance(last_good_repos, dict)
                    else list(last_good_repos))
         scope = ROLE_SCOPE.get()
         if scope is not None:
             entries = [r for r in entries if entry_key(r) in scope]
-        try:
-            sources = run_with_deadline(kg.source_status)
-        except Exception:
-            sources = None  # unknown: keep the standard instructions
-        return [{"role": "system", "content": system_prompt(entries, sources)}] + list(state["messages"])
+        # Unknown (None): keep the standard instructions and offer the tool;
+        # read_source explains itself if there is nothing to read.
+        return system_prompt(entries, sources), sources is None or any(sources.values())
 
-    return _prompt
+    return context

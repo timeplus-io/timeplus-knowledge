@@ -99,7 +99,8 @@ export the matching env var — whichever suits your deployment. Secrets are
 | `TPK_CHECKOUT_DIR` | `[server].checkout_dir` | `~/.tpk/checkouts` | GitHub checkout cache |
 | `TPK_TRANSFER_DIR` | `[server].transfer_dir` | system temp dir | Scratch space for corpus export/import through the UI (#102) |
 | `TPK_IMPORT_MAX_MB` | `[server].import_max_mb` | `2048` | Upload cap for `POST /api/corpus/import` (`0` = unlimited) |
-| `TPK_TOOL_TIMEOUT` | `[server].tool_timeout` | `25` | Seconds one knowledge-graph tool call (chat agent, MCP, Explorer) may take before it ends with a clear error; keep it below your MCP client's own limit (`0` = no limit) |
+| `TPK_TOOL_TIMEOUT` | `[server].tool_timeout` | `25` | Seconds one knowledge-graph call (chat agent, MCP, Explorer) may take before it ends with a clear error; keep it below your MCP client's own limit (`0` = no limit). Sign-in checks in front of a call have the same limit each, and end with 503 |
+| `TPK_TOOL_WAIT` | `[server].tool_wait` | `60` | Seconds a call may *also* wait while other calls use the shared database connection, before it ends with "busy, try again". An MCP client that gives up earlier than that does so on its own (`0` = waiting counts against `TPK_TOOL_TIMEOUT`) |
 | `TPK_SESSION_TTL` | `[server].session_ttl` | `86400` | Login session lifetime (seconds) |
 | `TPK_CHAT_AUDIT` | `[server].chat_audit` | `true` | Chat Q&A auditing (`false`/`0` disables) |
 | `TPK_DAILY_TOKEN_LIMIT` | `[server].daily_token_limit` | `500000` | Global fallback per-user daily token budget for non-admins (`0` = unlimited; a per-user or role `daily_token_limit` wins) |
@@ -802,7 +803,10 @@ fails to start, which shows up in `claude mcp list` as
 Tools: `search_entities`, `get_entity`, `neighbors`, `path_between`,
 `list_communities`, `read_source` (listed only when the server has source files,
 see [After an import](#after-an-import-no-source-files-106)). All are marked
-read-only (`readOnlyHint`), and each call ends within `TPK_TOOL_TIMEOUT`. `path_between` returns `{found, mode,
+read-only (`readOnlyHint`). A call may take `TPK_TOOL_TIMEOUT`, plus at most
+`TPK_TOOL_WAIT` in the queue behind other calls; the error says which of the two
+ran out. While the database does not answer at all, calls fail at once, and
+work again within seconds of its return. `path_between` returns `{found, mode,
 direction, path, note}`: `mode: "calls"` is a real directed call chain,
 `mode: "related"` only an association; when nothing is found it lists each
 end's direct callers/callees, because the extracted C++ call graph is

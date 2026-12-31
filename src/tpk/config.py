@@ -126,6 +126,13 @@ def tool_timeout() -> float:
     return max(setting("TPK_TOOL_TIMEOUT", "server", "tool_timeout", 25.0, cast=float), 0.0)
 
 
+def tool_wait() -> float:
+    """Seconds a tool call may ALSO spend queued behind other calls for the
+    shared database connection: env TPK_TOOL_WAIT > [server].tool_wait > 60.
+    0 counts queueing against tool_timeout."""
+    return max(setting("TPK_TOOL_WAIT", "server", "tool_wait", 60.0, cast=float), 0.0)
+
+
 def daily_token_limit() -> int:
     """Global fallback daily per-user token budget for non-admin chat (#62):
     env TPK_DAILY_TOKEN_LIMIT > [server].daily_token_limit > 500000. Applies to

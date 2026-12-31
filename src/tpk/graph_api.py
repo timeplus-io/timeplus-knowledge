@@ -15,21 +15,22 @@ def create_graph_router(kg, auth, prefix: str = "") -> APIRouter:
         """Resolve the caller's role scope (fail-closed, see
         auth.resolve_scope) and run the blocking KG call under it, off the
         event loop -- mirrors server.py's /chat handler."""
-        def _scope():
+        def work():
             try:
-                return auth_mod.resolve_scope(auth._client(), user, prefix=prefix)
+                scope = auth_mod.resolve_scope(auth._client(), user, prefix=prefix)
             except Exception:  # auth._client() itself failed
-                return None if user.role == auth_mod.ROLE_ADMIN else frozenset()
-
-        scope = await run_in_threadpool(_scope)
-        token = ROLE_SCOPE.set(scope) if scope is not None else None
-        try:
-            return await run_in_threadpool(run_with_deadline, fn)
-        except ToolTimeout:
-            raise HTTPException(504, "the knowledge graph did not answer in time")
-        finally:
-            if token is not None:
+                scope = None if user.role == auth_mod.ROLE_ADMIN else frozenset()
+            token = ROLE_SCOPE.set(scope)
+            try:
+                return fn()
+            finally:
                 ROLE_SCOPE.reset(token)
+
+        try:
+            return await run_in_threadpool(run_with_deadline, work)
+        except ToolTimeout as exc:
+            # 504: this call was too slow. 503: it never started.
+            raise HTTPException(504 if type(exc) is ToolTimeout else 503, exc.short)
 
     @router.get("/search")
     async def search(q: str = Query(""), kind: str = Query(""), repo: str = Query(""),

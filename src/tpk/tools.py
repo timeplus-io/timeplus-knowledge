@@ -6,31 +6,17 @@ Consumed by the MCP server (this plan) and the LangGraph agent (follow-up plan).
 import math
 import threading
 import time
-from contextvars import ContextVar, copy_context
+from contextvars import ContextVar
 from pathlib import Path
 
 from tpk import db
-from tpk.config import tool_timeout
+from tpk.limits import BUDGET, ToolTimeout, run_with_deadline  # noqa: F401 (re-exported)
 
 # Per-request cap on which corpus entry keys are queryable. `None` means
 # unrestricted (admin chat, MCP server, CLI). Set/reset by the /chat
 # handler for non-admin users; langchain-core's executor copies the
 # contextvars context into tool threads, so tool calls observe it.
 ROLE_SCOPE: ContextVar[frozenset[str] | None] = ContextVar("ROLE_SCOPE", default=None)
-
-# (monotonic end time, limit in seconds) of the tool call running in this
-# context, set by run_with_deadline; None = no limit.
-_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar("_DEADLINE", default=None)
-
-
-class ToolTimeout(TimeoutError):
-    """A tool call ran into the time limit."""
-
-    def __init__(self, limit: float):
-        super().__init__(
-            f"the call did not finish within the {limit:g}s time limit and was stopped. "
-            "Do not repeat it unchanged: narrow it (fewer hops, a repo or kind filter, "
-            "a smaller limit) or answer from what you already have.")
 
 
 class SourceUnavailable(ValueError):
@@ -46,45 +32,6 @@ class SourceUnavailable(ValueError):
             "this or any other path. Work from the graph: search_entities (file names and paths "
             "match too), get_entity, neighbors. If the answer needs the text of the file, say so "
             "and name the file; do not guess what it contains." + known)
-
-
-def run_with_deadline(fn, limit: float | None = None):
-    """Run a blocking tool call for at most `limit` seconds (default: the
-    TPK_TOOL_TIMEOUT setting; 0 = no limit), then raise ToolTimeout.
-
-    Python cannot interrupt a thread that waits on a socket, so the work runs
-    in a daemon thread that is abandoned at the limit. It does not linger:
-    every query it makes carries the remaining time (see _query_rows). The
-    caller's contextvars (ROLE_SCOPE) are copied into the thread."""
-    limit = tool_timeout() if limit is None else limit
-    if limit <= 0:
-        return fn()
-    done, box = threading.Event(), {}
-
-    def work():
-        _DEADLINE.set((time.monotonic() + limit, limit))
-        try:
-            box["result"] = fn()
-        except BaseException as exc:  # re-raised in the caller's thread
-            box["error"] = exc
-        finally:
-            done.set()
-
-    threading.Thread(target=copy_context().run, args=(work,), daemon=True, name="tpk-tool").start()
-    if not done.wait(limit):
-        raise ToolTimeout(limit)
-    if "error" in box:
-        raise box["error"]
-    return box["result"]
-
-
-def can_read_source(kg) -> bool:
-    """Whether to offer read_source to the current caller. When that cannot be
-    determined (database trouble), offer it: read_source explains itself."""
-    try:
-        return run_with_deadline(kg.has_any_source)
-    except Exception:
-        return True
 
 
 NODE_FIELDS = [
@@ -173,28 +120,30 @@ class KnowledgeGraph:
         `self._lock` for the duration of the call so overlapping tool calls
         (parallel LangGraph tool dispatch, concurrent /chat requests, the MCP
         server) never issue concurrent queries on the shared session."""
-        deadline = _DEADLINE.get()
-        if deadline is None:
+        budget = BUDGET.get()
+        if budget is None:
             with self._lock:
                 return self.client.query(sql, parameters=parameters).result_rows
-        end, limit = deadline
-        if not self._lock.acquire(timeout=max(end - time.monotonic(), 0)):
-            raise ToolTimeout(limit)
-        try:
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                raise ToolTimeout(limit)
-            # The engine gives up too, so an abandoned call frees the session.
-            return self.client.query(
-                sql, parameters=parameters,
-                settings={"max_execution_time": math.ceil(remaining)},
-            ).result_rows
-        except Exception as exc:
-            if time.monotonic() >= end and not isinstance(exc, ToolTimeout):
-                raise ToolTimeout(limit) from exc
-            raise
-        finally:
-            self._lock.release()
+        with budget.hold(self._lock):
+            left = budget.check()
+            try:
+                # The engine gives up too, so an abandoned call frees the session.
+                return self.client.query(
+                    sql, parameters=parameters,
+                    settings={"max_execution_time": math.ceil(left)},
+                ).result_rows
+            except Exception as exc:
+                try:
+                    budget.check()
+                except ToolTimeout as timeout:
+                    raise timeout from exc
+                raise
+
+    def corpus_entries(self) -> list:
+        """Every registry entry, enabled or not. Raises when it cannot be read."""
+        from tpk import corpus
+
+        return corpus.list_entries(_LockedClientProxy(self), prefix=self.prefix)
 
     def _corpus_state(self) -> tuple[list[str] | None, dict[str, Path]]:
         """Enabled entry keys + their resolved paths, cached for
@@ -211,7 +160,7 @@ class KnowledgeGraph:
         try:
             from tpk import corpus
 
-            entries = corpus.list_entries(_LockedClientProxy(self), prefix=self.prefix)
+            entries = self.corpus_entries()
             if entries:
                 keys = corpus.enabled_keys_from(entries)
                 paths = corpus.entry_paths([e for e in entries if e.enabled])
@@ -605,14 +554,19 @@ class KnowledgeGraph:
     @staticmethod
     def _resolve_repo_key(repo, corpus_paths, static_paths) -> str | None:
         """Resolve a repo argument to a known key, accepting either the full
-        entry key (name@ref) or the bare repo name. An exact key wins; a bare
-        name resolves only when it matches exactly one entry key by its name
-        part, so ambiguous refs (helm-charts@v13 vs @v12) return None and the
-        caller raises, prompting the agent to retry with an explicit key."""
-        if repo in corpus_paths or repo in static_paths:
+        entry key (name@ref) or the bare repo name. An exact live key wins,
+        then the live entries with that name, and only then the static
+        repos.toml paths: those are keyed by bare name and may still point at
+        an older ref than the registry (#107). A bare name with several live
+        refs (helm-charts@v13 vs @v12) returns None and the caller raises,
+        prompting the agent to retry with an explicit key."""
+        if repo in corpus_paths:
             return repo
-        matches = [k for k in {**static_paths, **corpus_paths} if k.split("@", 1)[0] == repo]
-        return matches[0] if len(matches) == 1 else None
+        for paths in (corpus_paths, static_paths):
+            matches = [k for k in paths if k.split("@", 1)[0] == repo]
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+        return repo if repo in static_paths else None
 
     @staticmethod
     def _has_files(root) -> bool:
@@ -711,7 +665,8 @@ class KnowledgeGraph:
             # Include the live corpus entry keys (name@ref), not just the
             # static `repo_paths` bare names, so the LLM sees the actual
             # valid keys to retry with.
-            known = sorted(set(static_paths) | set(corpus_paths))
+            live_names = {k.split("@", 1)[0] for k in corpus_paths}
+            known = sorted(set(corpus_paths) | {k for k in static_paths if k not in live_names})
             raise ValueError(f"unknown repo {repo!r}; known: {known}")
         root = corpus_paths.get(key) or static_paths[key]
         target = (Path(root) / file_path).resolve()
