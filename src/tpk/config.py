@@ -118,6 +118,21 @@ def anonymous_daily_token_limit() -> int:
     return int(setting("TPK_ANONYMOUS_DAILY_TOKEN_LIMIT", "server", "anonymous_daily_token_limit", 100_000, cast=int))
 
 
+def tool_timeout() -> float:
+    """Seconds one knowledge-graph tool call may take (#106): env
+    TPK_TOOL_TIMEOUT > [server].tool_timeout > 25. Below the 30s after which
+    common MCP clients give up on their own, so the caller reads our reason
+    instead of a bare client-side timeout. 0 disables the limit."""
+    return max(setting("TPK_TOOL_TIMEOUT", "server", "tool_timeout", 25.0, cast=float), 0.0)
+
+
+def tool_wait() -> float:
+    """Seconds a tool call may ALSO spend queued behind other calls for the
+    shared database connection: env TPK_TOOL_WAIT > [server].tool_wait > 60.
+    0 counts queueing against tool_timeout."""
+    return max(setting("TPK_TOOL_WAIT", "server", "tool_wait", 60.0, cast=float), 0.0)
+
+
 def daily_token_limit() -> int:
     """Global fallback daily per-user token budget for non-admin chat (#62):
     env TPK_DAILY_TOKEN_LIMIT > [server].daily_token_limit > 500000. Applies to

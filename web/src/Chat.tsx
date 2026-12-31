@@ -4,7 +4,7 @@ import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import { apiFetch } from "./api";
-import { readSource, type SourceResponse } from "./graph";
+import { readSource, sourceErrorText, type SourceResponse } from "./graph";
 
 // Models emit <br> inside GFM table cells (cells cannot hold real
 // newlines). rehype-raw parses raw HTML, then rehype-sanitize strips it
@@ -151,14 +151,14 @@ function LightbulbIcon() {
 // Sources panel on `canViewSource`, and the server withholds source events
 // from users without it, so this card never needs its own restricted state.
 function SourceCard({ n, source }: { n?: number; source: SourceEventPayload }) {
-  const [preview, setPreview] = useState<SourceResponse | "loading" | "error">("loading");
+  const [preview, setPreview] = useState<SourceResponse | "loading" | { error: string }>("loading");
 
   useEffect(() => {
     let cancelled = false;
     setPreview("loading");
     readSource(source.repo, source.file_path, source.line_start, source.line_end)
       .then((r) => { if (!cancelled) setPreview(r); })
-      .catch(() => { if (!cancelled) setPreview("error"); });
+      .catch((err) => { if (!cancelled) setPreview({ error: sourceErrorText(err) }); });
     return () => { cancelled = true; };
   }, [source.repo, source.file_path, source.line_start, source.line_end]);
 
@@ -170,8 +170,8 @@ function SourceCard({ n, source }: { n?: number; source: SourceEventPayload }) {
       </div>
       {preview === "loading" ? (
         <div className="tk-source-preview-status">Loading preview…</div>
-      ) : preview === "error" ? (
-        <div className="tk-source-preview-status">Preview unavailable</div>
+      ) : "error" in preview ? (
+        <div className="tk-source-preview-status">{preview.error}</div>
       ) : (
         <div className="tk-source-preview">
           {preview.lines.map((line, i) => (

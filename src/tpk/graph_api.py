@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 
 import tpk.auth as auth_mod
-from tpk.tools import ROLE_SCOPE
+from tpk.tools import ROLE_SCOPE, SourceUnavailable, ToolTimeout, run_with_deadline
 
 
 def create_graph_router(kg, auth, prefix: str = "") -> APIRouter:
@@ -15,19 +15,22 @@ def create_graph_router(kg, auth, prefix: str = "") -> APIRouter:
         """Resolve the caller's role scope (fail-closed, see
         auth.resolve_scope) and run the blocking KG call under it, off the
         event loop -- mirrors server.py's /chat handler."""
-        def _scope():
+        def work():
             try:
-                return auth_mod.resolve_scope(auth._client(), user, prefix=prefix)
+                scope = auth_mod.resolve_scope(auth._client(), user, prefix=prefix)
             except Exception:  # auth._client() itself failed
-                return None if user.role == auth_mod.ROLE_ADMIN else frozenset()
-
-        scope = await run_in_threadpool(_scope)
-        token = ROLE_SCOPE.set(scope) if scope is not None else None
-        try:
-            return await run_in_threadpool(fn)
-        finally:
-            if token is not None:
+                scope = None if user.role == auth_mod.ROLE_ADMIN else frozenset()
+            token = ROLE_SCOPE.set(scope)
+            try:
+                return fn()
+            finally:
                 ROLE_SCOPE.reset(token)
+
+        try:
+            return await run_in_threadpool(run_with_deadline, work)
+        except ToolTimeout as exc:
+            # 504: this call was too slow. 503: it never started.
+            raise HTTPException(504 if type(exc) is ToolTimeout else 503, exc.short)
 
     @router.get("/search")
     async def search(q: str = Query(""), kind: str = Query(""), repo: str = Query(""),
@@ -87,6 +90,8 @@ def create_graph_router(kg, auth, prefix: str = "") -> APIRouter:
                      user=Depends(auth.require_cap(auth_mod.CAP_SOURCE_VIEW))):
         try:
             lines = await _scoped(user, lambda: kg.read_source(repo, file_path, line_start, line_end))
+        except SourceUnavailable as exc:
+            raise HTTPException(404, exc.short)
         except ValueError as exc:
             raise HTTPException(404, str(exc))
         return {"repo": repo, "file_path": file_path, "line_start": line_start,

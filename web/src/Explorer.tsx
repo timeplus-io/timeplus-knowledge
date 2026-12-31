@@ -4,6 +4,7 @@ import {
   getEntity,
   getNeighbors,
   readSource,
+  sourceErrorText,
   searchEntities,
   type Entity,
   type NeighborEdge,
@@ -86,7 +87,7 @@ export default function Explorer({ onAsk }: { onAsk?: (text: string) => void }) 
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const [source, setSource] = useState<SourceResponse | "loading" | "error" | null>(null);
+  const [source, setSource] = useState<SourceResponse | "loading" | { error: string } | null>(null);
 
   // Guards against a slow earlier search/select response clobbering a
   // faster later one (e.g. rapid filter changes or result clicks).
@@ -194,8 +195,8 @@ export default function Explorer({ onAsk }: { onAsk?: (text: string) => void }) 
     try {
       const r = await readSource(entity.repo, entity.file_path, lineStart, lineEnd);
       setSource(r);
-    } catch {
-      setSource("error");
+    } catch (err) {
+      setSource({ error: sourceErrorText(err) });
     }
   }
 
@@ -331,8 +332,8 @@ export default function Explorer({ onAsk }: { onAsk?: (text: string) => void }) 
                     </div>
                     {source === "loading" ? (
                       <div className="tk-source-preview-status">Loading…</div>
-                    ) : source === "error" ? (
-                      <div className="tk-source-preview-status">Source unavailable</div>
+                    ) : "error" in source ? (
+                      <div className="tk-source-preview-status">{source.error}</div>
                     ) : (
                       <div className="tk-source-preview">
                         {source.lines.map((line, i) => (

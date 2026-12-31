@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from tpk.agent import RECURSION_LIMIT, build_agent, system_prompt
@@ -87,7 +88,7 @@ def test_build_agent_answers_via_fake_model(monkeypatch):
     agent = build_agent(
         FakeKG(), AgentConfig(provider="openai", model="x"), REPOS, model=fake
     )
-    result = agent.invoke({"messages": [("user", "what is proton?")]})
+    result = asyncio.run(agent.ainvoke({"messages": [("user", "what is proton?")]}))
     assert result["messages"][-1].content == "grounded answer"
 
 
@@ -119,7 +120,7 @@ def test_build_agent_with_corpus_provider_renders_live_prompt(monkeypatch):
         FakeKG(), AgentConfig(provider="openai", model="x"), {},
         model=fake, corpus_provider=provider,
     )
-    result = agent.invoke({"messages": [("user", "hi")]})
+    result = asyncio.run(agent.ainvoke({"messages": [("user", "hi")]}))
     assert result["messages"][-1].content == "ok"
     assert seen  # provider consulted during invocation
 
@@ -148,36 +149,36 @@ def test_build_agent_falls_back_to_seed_corpus_when_provider_raises(monkeypatch)
         FakeKG(), AgentConfig(provider="openai", model="x"), REPOS,
         model=fake, corpus_provider=broken_provider,
     )
-    result = agent.invoke({"messages": [("user", "hi")]})
+    result = asyncio.run(agent.ainvoke({"messages": [("user", "hi")]}))
 
     assert result["messages"][-1].content == "fallback ok"
     system_text = seen_messages[0][0].content
     assert "proton" in system_text and "Core streaming SQL engine" in system_text
 
 
-def test_live_prompt_lists_only_entries_inside_the_active_scope():
+def test_live_context_lists_only_entries_inside_the_active_scope():
     """The corpus list in the prompt follows ROLE_SCOPE, so a scoped turn
     (a role, or the anonymous public scope, #94) never claims coverage of
     entries the tools cannot reach."""
-    from tpk.agent import live_prompt
+    from tpk.agent import live_context
     from tpk.config import RepoConfig
     from tpk.tools import ROLE_SCOPE
 
     docs = RepoConfig(name="docs", github="o/docs", ref="main", visibility="public", description="Public docs")
     proton = RepoConfig(name="proton", github="o/proton", ref="v1", visibility="internal", description="Engine")
-    prompt_fn = live_prompt([docs, proton], corpus_provider=lambda: [docs, proton])
+    context = live_context([docs, proton], corpus_provider=lambda: [docs, proton])
 
-    unscoped = prompt_fn({"messages": []})[0]["content"]
+    unscoped = context()[0]
     assert "docs@main" in unscoped and "proton@v1" in unscoped
     token = ROLE_SCOPE.set(frozenset({"docs@main"}))
     try:
-        scoped = prompt_fn({"messages": []})[0]["content"]
+        scoped = context()[0]
     finally:
         ROLE_SCOPE.reset(token)
     assert "docs@main" in scoped and "proton@v1" not in scoped
     token = ROLE_SCOPE.set(frozenset())
     try:
-        empty = prompt_fn({"messages": []})[0]["content"]
+        empty = context()[0]
     finally:
         ROLE_SCOPE.reset(token)
     assert "proton@v1" not in empty and "docs@main" not in empty

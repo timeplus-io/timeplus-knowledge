@@ -22,9 +22,10 @@ import logging
 import time
 
 import timeplus_connect
+from timeplus_connect.driver.exceptions import DatabaseError, OperationalError
 from timeplus_connect.driver.httputil import default_pool_manager
 
-from tpk.config import Settings, database, db_backend
+from tpk.config import Settings, database, db_backend, tool_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,9 @@ def delete(client, stream: str, where: str, parameters: dict, pk: tuple[str, ...
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
-def get_client(settings: Settings):
+def get_client(settings: Settings, read_timeout: float | None = None):
+    """`read_timeout` (seconds) replaces the driver's 300s wait for a response;
+    None keeps the default (schema work, ingest and import can be slow)."""
     kwargs = dict(
         host=settings.host,
         port=settings.port,
@@ -97,7 +100,32 @@ def get_client(settings: Settings):
     # to pick a pool manager itself, so hand it the plain one.
     if settings.host.lower() in _LOOPBACK_HOSTS:
         kwargs["pool_mgr"] = default_pool_manager()
+    if read_timeout:
+        kwargs["send_receive_timeout"] = read_timeout
+        kwargs["connect_timeout"] = min(10, read_timeout)  # 10 = the driver's own
     return timeplus_connect.get_client(**kwargs)
+
+
+def get_bounded_client(settings: Settings):
+    """A client for work under a time limit (limits.run_with_deadline): the
+    knowledge graph's shared one and the auth store's. A call that is given up
+    leaves its thread waiting for the response; the read timeout just above
+    the limit ends that soon."""
+    limit = tool_timeout()
+    return get_client(settings, read_timeout=limit + 5 if limit else None)
+
+
+def responds(timeout: float = 3.0) -> bool:
+    """Does the server still answer queries? Connecting runs a few trivial
+    ones. An error it reports itself is an answer too: the question is whether
+    waiting for it makes sense."""
+    try:
+        get_client(Settings.from_env(), read_timeout=timeout).close()
+    except OperationalError:  # no connection, or no response in time
+        return False
+    except DatabaseError:
+        return True
+    return True
 
 
 def connect_with_retry(settings: Settings, timeout_s: float = 60.0,

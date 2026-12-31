@@ -10,21 +10,62 @@ import sys
 import anyio.to_thread
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver import MCPServer as FastMCP
+from mcp.types import ListToolsResult, ToolAnnotations
 
 from tpk import corpus, db
 from tpk.config import Settings, config_path, load_repos
 from tpk.config import repo_paths as resolved_repo_paths
-from tpk.tools import KnowledgeGraph
+from tpk.tools import KnowledgeGraph, SourceUnavailable, run_with_deadline
 from tpk.version import get_version
 
 REPOS_TOML = config_path()
+
+# Every tool only reads the graph. Clients that ask a person to approve each
+# call can use this hint to skip that.
+READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+
+# Told through a tool description because many clients ignore server
+# `instructions`. Kept short: some cut descriptions at 1024 characters.
+NO_SOURCES_NOTE = (
+    "\nThis server has no source files, only the graph (names, kinds, paths, lines, "
+    "relations). If a question needs the text of a file, say so and name the file "
+    "instead of guessing its content.")
+
+
+class GraphMCP(FastMCP):
+    """Offers read_source only while there is something to read (#106)."""
+
+    def __init__(self, kg, guard, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._kg, self._guard = kg, guard
+
+    async def _handle_list_tools(self, ctx, params):
+        """A client's request. Through the guard, like a tool call: which
+        files there are to read depends on the caller's role."""
+        try:
+            readable = await self._guard(ctx, self._kg.has_any_source, tool="tools/list")
+        except Exception:
+            # Unknown: offer the tool, it explains itself. An unanswered
+            # lookup must not cost the client its whole tool list.
+            readable = True
+        return ListToolsResult(tools=await self._offered(readable))
+
+    async def _offered(self, readable: bool):
+        tools = await super().list_tools()
+        if readable:
+            return tools
+        return [
+            t.model_copy(update={"description": t.description + NO_SOURCES_NOTE})
+            if t.name == "search_entities" else t
+            for t in tools if t.name != "read_source"
+        ]
 
 
 async def _unguarded(ctx, fn, *, tool: str, needs_source: bool = False):
     """stdio: local, single-user, unrestricted -- run the KG call as-is, but
     off the event loop: the tools are async, and blocking DB/file work on the
     loop thread would stall the whole stdio server for its duration."""
-    return await anyio.to_thread.run_sync(fn)
+    return await anyio.to_thread.run_sync(run_with_deadline, fn)
 
 
 def build_server(kg, guard=None) -> FastMCP:
@@ -33,9 +74,9 @@ def build_server(kg, guard=None) -> FastMCP:
     mcp_http.make_guard(), which applies the caller's role scope and the
     source:view gate (#74)."""
     run = guard or _unguarded
-    server = FastMCP("timeplus-knowledge", version=get_version()[0])
+    server = GraphMCP(kg, run, "timeplus-knowledge", version=get_version()[0])
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     async def search_entities(ctx: Context, query: str, kinds: list[str] | None = None,
                               repos: list[str] | None = None, limit: int = 20) -> list[dict]:
         """Find code/doc entities in the Timeplus knowledge graph by keyword.
@@ -44,12 +85,12 @@ def build_server(kg, guard=None) -> FastMCP:
         return await run(ctx, lambda: kg.search_entities(query, kinds=kinds, repos=repos, limit=limit),
                          tool="search_entities")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     async def get_entity(ctx: Context, entity_id: str) -> dict | None:
         """Fetch the full record for one entity by its id."""
         return await run(ctx, lambda: kg.get_entity(entity_id), tool="get_entity")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     async def neighbors(ctx: Context, entity_id: str, rels: list[str] | None = None,
                         direction: str = "both", depth: int = 1,
                         confidence: str | None = None) -> dict:
@@ -59,7 +100,7 @@ def build_server(kg, guard=None) -> FastMCP:
                                                    depth=depth, confidence=confidence),
                          tool="neighbors")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     async def path_between(ctx: Context, id_a: str, id_b: str, max_depth: int = 8,
                            mode: str = "auto") -> dict:
         """How are two entities connected? Returns {found, mode, direction, path,
@@ -71,12 +112,11 @@ def build_server(kg, guard=None) -> FastMCP:
         one. When found is false, `callees_of_a` / `callers_of_b` list the
         direct calls at each end: the extracted call graph is incomplete
         (C++ virtual dispatch, untyped member calls), so continue from those
-        with neighbors() and read_source rather than concluding "no
-        connection". max_depth is capped at 12."""
+        with neighbors() rather than concluding "no connection". max_depth is capped at 12."""
         return await run(ctx, lambda: kg.path_between(id_a, id_b, max_depth=max_depth, mode=mode),
                          tool="path_between")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     async def list_communities(ctx: Context, repo: str | None = None,
                                limit: int | None = None, min_nodes: int = 1) -> dict:
         """Cluster overview, largest first. BOUNDED: returns at most `limit`
@@ -89,10 +129,19 @@ def build_server(kg, guard=None) -> FastMCP:
         return await run(ctx, lambda: kg.list_communities(repo=repo, limit=limit, min_nodes=min_nodes),
                          tool="list_communities")
 
-    @server.tool()
+    @server.tool(annotations=READ_ONLY)
     async def read_source(ctx: Context, repo: str, file_path: str, line_start: int, line_end: int) -> str:
-        """Read exact lines from a repo checkout so answers can quote real code."""
-        return await run(ctx, lambda: kg.read_source(repo, file_path, line_start, line_end),
+        """Read exact lines from a repo checkout so answers can quote real code.
+        A SOURCE_UNAVAILABLE result means this server has no files for that
+        repo: do not call it again there."""
+        def read():
+            try:
+                return kg.read_source(repo, file_path, line_start, line_end)
+            except SourceUnavailable as exc:
+                # A normal result: clients and models retry errors.
+                return str(exc)
+
+        return await run(ctx, read,
                          tool="read_source", needs_source=True)
 
     return server
@@ -123,7 +172,7 @@ def main() -> None:
     prefix = settings.stream_prefix
     corpus.seed_from_toml(client, REPOS_TOML, prefix=prefix)
     repos = load_repos(REPOS_TOML)
-    kg = KnowledgeGraph(client, stream_prefix=prefix, repo_paths=resolved_repo_paths(repos))
+    kg = KnowledgeGraph(db.get_bounded_client(settings), stream_prefix=prefix, repo_paths=resolved_repo_paths(repos))
     build_server(kg).run()  # stdio transport
 
 

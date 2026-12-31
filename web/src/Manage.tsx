@@ -544,7 +544,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                 )}
                 <div className="tk-form-hint">
                   One <code>.tar.gz</code> with the graph, corpus entries and ingest history of the chosen scope.
-                  Users and roles are not included. <code>tpk import</code> and <strong>Import corpus</strong> read it.
+                  Source files, users and roles are not included. <code>tpk import</code> and <strong>Import corpus</strong> read it.
                 </div>
               </div>
 
@@ -578,7 +578,8 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                        onChange={(e) => chooseImportFile(e.target.files?.[0] ?? null)} />
                 <div className="tk-form-hint">
                   A <code>.tar.gz</code> from <strong>Export corpus</strong> or <code>tpk export</code>: graph, corpus
-                  entries and ingest history. Users and roles are not included. Loading runs as a job in the
+                  entries and ingest history. Users and roles are not included, and neither are the source files:
+                  answers that quote code or docs need a checkout on this server too. Loading runs as a job in the
                   panel below; without <em>replace</em> it upserts into the current graph.
                 </div>
                 {importPeek === "reading" && <div className="tk-form-hint">Reading bundle…</div>}

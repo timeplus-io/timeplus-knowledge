@@ -18,6 +18,17 @@ def _disable_chat_audit_by_default(monkeypatch):
     monkeypatch.setenv("TPK_CHAT_AUDIT", "0")
 
 
+@pytest.fixture(autouse=True)
+def _database_health(monkeypatch):
+    """A fresh health check per test that finds the database answering: the
+    real one would probe the network, and its verdict is process-wide."""
+    try:
+        from tpk import limits
+    except ImportError:  # running this suite against older code
+        return
+    monkeypatch.setattr(limits, "HEALTH", limits.DatabaseHealth(probe=lambda: True))
+
+
 @pytest.fixture()
 def tp():
     from tpk.config import Settings
