@@ -67,7 +67,8 @@ def test_jobmanager_import_job_loads_bundle_and_cleans_up(monkeypatch, tmp_path)
     def fake_import(client, in_dir, prefix="", replace=False, entries=None):
         seen["in_dir"], seen["replace"], seen["prefix"] = in_dir, replace, prefix
         seen["entries"] = entries
-        return {"format": "Parquet", "streams": {"kg_nodes": {"rows": 7}, "kg_edges": {"rows": 4}}}
+        return {"format": "Parquet", "streams": {"kg_nodes": {"rows": 7}, "kg_edges": {"rows": 4}},
+                "loaded_sources": ["docs@v1"], "kept_private": []}
 
     monkeypatch.setattr(api_mod.transfer, "import_bundle", fake_import)
     bundle = tmp_path / "bundle"
@@ -99,7 +100,8 @@ def test_jobmanager_import_job_passes_selected_entries(monkeypatch, tmp_path):
 
     def fake_import(client, in_dir, prefix="", replace=False, entries=None):
         seen["replace"], seen["entries"] = replace, entries
-        return {"format": "Parquet", "streams": {"kg_nodes": {"rows": 2}}}
+        return {"format": "Parquet", "streams": {"kg_nodes": {"rows": 2}},
+                "loaded_sources": [], "kept_private": []}
 
     monkeypatch.setattr(api_mod.transfer, "import_bundle", fake_import)
     bundle = tmp_path / "bundle"

@@ -228,6 +228,12 @@ def ensure_schema(client, prefix: str = "") -> None:
     # and is a no-op if it already exists, on both timeplusd and proton.
     client.command(f"CREATE DATABASE IF NOT EXISTS {database()}")
     ensure_graph_streams(client, prefix)
+    # Which commit an entry's graph is from, and whether that is certain
+    # (ingest.mark_writing). Of this deployment: never in a bundle.
+    client.command(_keyed_stream(prefix, "kg_graph_state", [
+        "entry_key string", "status string", "commit string", "run_id string",
+        "updated_at datetime64(3, 'UTC')",
+    ], pk="entry_key"))
     client.command(_keyed_stream(prefix, "kg_users", [
         "username string", "password_hash string", "role string",
         "must_change_password bool", "disabled bool",
@@ -312,7 +318,7 @@ def drop_schema(client, prefix: str) -> None:
     if not prefix:
         raise ValueError("refusing to drop unprefixed (production) streams")
     for name in (
-        "kg_nodes", "kg_edges", "kg_ingest_log", "kg_repos",
+        "kg_nodes", "kg_edges", "kg_ingest_log", "kg_repos", "kg_graph_state",
         "kg_users", "kg_roles", "kg_sessions", "kg_api_tokens",
         "kg_api_token_usage", "chat_audit_log", "chat_usage",
     ):

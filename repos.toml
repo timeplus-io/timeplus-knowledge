@@ -50,6 +50,8 @@ token_budget = 16000
 
 [server]
 # checkout_dir = "~/.tpk/checkouts"  # env: TPK_CHECKOUT_DIR (github checkout cache)
+# sources_max_mb    = 1024           # env: TPK_SOURCES_MAX_MB    (source files in one export/import bundle, unpacked)
+# sources_max_files = 100000         # env: TPK_SOURCES_MAX_FILES (their number)
 # tool_timeout = 25                  # env: TPK_TOOL_TIMEOUT  (seconds one graph tool call may take; 0 = no limit)
 # tool_wait    = 60                  # env: TPK_TOOL_WAIT     (seconds it may also queue behind other calls)
 # session_ttl  = 86400               # env: TPK_SESSION_TTL  (login session lifetime, seconds)
