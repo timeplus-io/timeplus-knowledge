@@ -30,7 +30,9 @@ STREAMS = {"kg_nodes": "id, repo, name, summary", "kg_edges": "src, dst, rel, re
 
 @pytest.fixture(autouse=True)
 def _quick_signs_of_life(monkeypatch):
-    for name, seconds in (("BEAT", 0.3), ("STOP_AFTER", 5.0), ("WATCH", 2.5)):
+    # In the order of the real ones.
+    assert staging.BEAT < staging.STOP_AFTER < staging.WATCH
+    for name, seconds in (("BEAT", 0.3), ("STOP_AFTER", 4.0), ("WATCH", 6.0)):
         monkeypatch.setattr(staging, name, seconds)
 
 

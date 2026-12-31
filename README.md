@@ -731,6 +731,13 @@ files not used", and **Fetch sources** or **Reindex** gets the right ones. Files
 that were copied into the folder of a GitHub entry by hand are such a case, and
 adding or importing the entry removes them.
 
+After an update from 0.0.9 or older, look for that text in the Manage table. It can
+stand at entries whose ref has a `/` or `_` and whose last ingest failed after its
+fetch, or that were never indexed, and at checkouts with a mirror as `origin`, git
+worktrees and files copied by hand. Use **Fetch sources**, or **Reindex** where that
+is refused. The first reindex of a ref with a `/` or `_` clones the repository anew,
+so for a private one `GITHUB_TOKEN` must be valid then.
+
 A deployment that already has two such entries starts as before, but reads the
 source files of neither: the Manage table says "same folder on the server as …",
 `read_source` answers `SOURCE_UNAVAILABLE`, and an export has the graph of both

@@ -129,6 +129,7 @@ class ImportRun:
         # Rows become readable in the order they were written. So when this one
         # can be read, an import that has written its own before can be seen; one
         # that comes later sees this one. Of two at the same moment none may start.
+        self._last = _now()             # it lives from here: `clear_dead` can take WATCH
         self._write(self._client)
         self._thread = threading.Thread(target=self._keep_alive, daemon=True)
         self._thread.start()

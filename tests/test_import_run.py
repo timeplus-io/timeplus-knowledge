@@ -313,6 +313,55 @@ def test_an_import_does_not_come_back_wherever_it_was_stopped(monkeypatch, where
         run.check()
 
 
+@pytest.mark.parametrize("where", ["", "insert"])
+def test_an_import_starts_after_it_has_watched_a_dead_one(monkeypatch, where):
+    """That takes longer than an import may be silent. One that is stopped while
+    it records itself does not go on."""
+    now, rows = [1000, 5000], {}
+
+    def insert(_stream, values, column_names):
+        rows[values[0][0]] = values[0][1]
+        now[0] += (staging.STOP_AFTER + 1) * (where == "insert")
+
+    def watch(*a):
+        now[:] = [t + staging.WATCH for t in now]
+        return set()
+    client = SimpleNamespace(insert=insert)
+    monkeypatch.setattr(staging, "time", SimpleNamespace(
+        monotonic=lambda: now[0], time=lambda: now[1], sleep=lambda s: now.__setitem__(0, now[0] + s)))
+    monkeypatch.setattr(staging, "BEAT", 600)
+    monkeypatch.setattr(staging, "clear_dead", watch)
+    monkeypatch.setattr(staging, "_runs", lambda *a: dict(rows))
+    monkeypatch.setattr(staging, "_forget", lambda *a: rows.clear())
+    monkeypatch.setattr(db, "ensure_graph_streams", lambda *a: None)
+    with staging.ImportRun(client, "") as run:
+        assert list(rows) == [run._id]
+        if where:
+            with pytest.raises(SourcesError, match="interrupted for too long"):
+                run.check()
+        else:
+            run.check()
+
+
+def test_an_import_that_was_stopped_at_its_end_does_not_say_that_it_is_complete(w, target):  # noqa: F811
+    out, _ = w.export(include_sources=False)
+    real = transfer._switch
+
+    def closed(client, manifest, run, *a):
+        loaded = real(client, manifest, run, *a)
+        run._end.set()
+        run._thread.join()
+        run._last = tuple(t - staging.STOP_AFTER - 1 for t in run._last)
+        return loaded
+    with w.mp.context() as mp:
+        mp.setattr(transfer, "_switch", closed)
+        with pytest.raises(SourcesError, match="interrupted for too long"):
+            w.imported(out, replace=True)
+    assert ingest.unfinished(w.client, target)
+    w.imported(out, replace=True)
+    assert _until(lambda: not ingest.unfinished(w.client, target) & w.entries(target).keys())
+
+
 def test_an_import_whose_record_is_gone_changes_nothing_more(w, target):  # noqa: F811
     out, _ = w.export(include_sources=False)
     real, before = transfer._checked_entries, _all(w)

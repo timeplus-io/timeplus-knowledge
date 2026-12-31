@@ -533,6 +533,7 @@ def _import(client, src: Path, manifest: dict, prefix: str, replace: bool, selec
             corpus.upsert_entry(client, cfg, prefix=prefix)
         loaded = _switch(client, manifest, run, prefix, sorted(loaded_keys), replace, everything)
         _record_loaded_runs(client, prefix, registry, bundle_runs, here_before)
+        run.check()
         ingest.mark_ok(client, prefix, {k: bundle_commits.get(k) for k in changing & loaded_keys}, run_id)
         ingest.forget_state(client, prefix, changing - loaded_keys)
         done = _install_sources([c for c in registry if entry_key(c) in changing], bundle_commits,
