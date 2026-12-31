@@ -608,12 +608,13 @@ corpus** dialog shows the same.
   same repository and ref, an overlapping folder or the same files, or has the
   same repository at a commit that is not known. When it has only some of the
   files, because it is at another commit, they go out; the list says so.
-- **For every other entry the bundle holds no source text at all.** Comments and
-  docstrings, which the graph keeps as `rationale` nodes, are replaced by
-  "rationale at line N"; summaries are left out. Names
-  of functions, classes and files, paths, lines and relations stay. The same goes
-  for an entry made public after its last ingest, until it is reindexed. Ingest
-  error messages are left out for every entry, since they can quote a file.
+- **An entry that is not public still brings its whole graph along**: names of
+  functions, classes and files, paths, lines and relations, but also comments and
+  docstrings word for word, and in a semantic ingest the names of topics and
+  documents. Only its source files stay out. `tpk export` and the dialog say so;
+  leave the entry out of the export if that is too much.
+- Ingest error messages are left out for every entry, since they can quote a line
+  of a file.
 - Text files only, up to 2 MB each, as committed at the commit of the graph:
   local edits, untracked files, binary files (images) and links are left out, and
   so are paths more than 32 folders deep.

@@ -26,7 +26,8 @@ pytestmark = requires_timeplus
 
 PUB = RepoConfig(name="docs", github="o/docs", ref="v1", visibility="public", description="Docs")
 PRIV = RepoConfig(name="code", github="o/code", ref="v1", visibility="internal", description="Code")
-MARK = "ZZSECRET"          # in every text of the private entry that could carry source
+MARK = "ZZSECRET"          # in every text of the private entry
+FILE = "only in the file"  # in its source file and nowhere in its graph
 LONG = f"{MARK} " + "a sentence somebody wrote " * 6
 
 
@@ -62,7 +63,7 @@ class World:
         self.here("exporter")
         self.shas = {
             "docs@v1": make_repo(self.remotes / "o/docs", {"guide.md": "# Guide\nThe port is 8123.\n"}),
-            "code@v1": make_repo(self.remotes / "o/code", {"src/a.py": f"# {MARK} in a file\n"}),
+            "code@v1": make_repo(self.remotes / "o/code", {"src/a.py": f"# {MARK} {FILE}\n"}),
         }
         for cfg, mark in ((PUB, "OPENTEXT"), (PRIV, MARK)):
             self.add(cfg, mark)
@@ -127,38 +128,36 @@ def _holds(folder, text: str) -> list[str]:
 
 # -- what the bundle holds ---------------------------------------------------
 
-def test_bundle_has_the_public_sources_and_no_private_text(w):
+def test_bundle_has_the_public_sources_and_no_private_files(w):
     out, manifest = w.export()
     assert manifest["bundle_version"] == 2 and manifest["entries"] == ["code@v1", "docs@v1"]
     assert list(manifest["sources"]["entries"]) == ["docs@v1"]
     assert manifest["sources"]["entries"]["docs@v1"]["commit"] == w.shas["docs@v1"]
-    assert _holds(out, MARK) == []
+    assert _holds(out, FILE) == []
     assert "sources-need-a-newer-tpk.tar" in _holds(out, "The port is 8123.")
-    # The public entry keeps its texts, and the private one its structure.
-    assert _holds(out, "OPENTEXT") == ["kg_nodes.native"]
+    # The graph goes in whole, also that of the private entry.
     w.imported(out)
-    names = {r[0]: r[1:] for r in w.client.query(
-        f"SELECT id, name, qualified_name, summary, line_start FROM table({w.new_prefix}kg_nodes)").result_rows}
-    assert names["code1"] == ("run_pump", "src/a.py::run_pump", "", 3)
-    assert names["code2"] == ("rationale at line 4", "src/a.py::rationale_code2", "", 4)
-    assert names["code3"][0] == "doc at line 5" and names["code4"][0] == "symbol at line 6"
-    assert names["docs2"][0] == "OPENTEXT why it is so" and names["docs1"][2] == "OPENTEXT docstring"
+    sql = "SELECT id, kind, name, qualified_name, summary, line_start, visibility FROM table({}kg_nodes) ORDER BY id"
+    here, there = (w.client.query(sql.format(p)).result_rows for p in (w.prefix, w.new_prefix))
+    assert there == here and len(there) == 8
+    assert {f"{MARK} why it is so", LONG, f"two\n{MARK}"} <= {r[2] for r in there}
+    assert f"{MARK} docstring" in {r[4] for r in there}
 
 
 def test_private_entry_picked_by_hand(w):
     out, manifest = w.export(entries=["code@v1"])
     assert "sources" not in manifest and manifest["bundle_version"] == 1
-    assert _holds(out, MARK) == []
+    assert _holds(out, FILE) == []
     # `only_sources` can only take away.
     out, manifest = w.export("b2", only_sources=["code@v1"])
-    assert "sources" not in manifest and _holds(out, MARK) == []
+    assert "sources" not in manifest and _holds(out, FILE) == []
 
 
 def test_entry_that_became_private(w):
     w.flip(PUB, "internal")
     out, manifest = w.export()
     assert "sources" not in manifest
-    assert _holds(out, "OPENTEXT") == [] and _holds(out, "The port is") == []
+    assert _holds(out, "The port is") == [] and _holds(out, "OPENTEXT") == ["kg_nodes.native"]
 
 
 @pytest.mark.parametrize("when", ["before the files", "after the files"])
@@ -181,9 +180,8 @@ def test_entry_that_becomes_private_while_the_export_runs(w, when):
     assert [p.name for p in out.iterdir()] == ["mine.txt"]
 
 
-def test_the_graph_texts_are_checked_again_too(w):
-    """Also without source files a bundle must not keep texts of an entry that
-    turned private half-way."""
+def test_a_bundle_does_not_mark_an_entry_public_that_is_private_by_then(w):
+    """Also without source files: an import would open the entry up."""
     real, calls = transfer.list_entry_keys, []
 
     def keys(*a, **k):
@@ -196,20 +194,18 @@ def test_the_graph_texts_are_checked_again_too(w):
         w.export(include_sources=False)
 
 
-def test_entry_that_became_public_keeps_its_old_texts_out_until_reindexed(w):
+def test_entry_that_became_public(w):
     w.flip(PRIV, "public")
     out, manifest = w.export()
-    # Its files are public now and are carried; what was indexed while it was
-    # private is still marked so, node by node.
     assert set(manifest["sources"]["entries"]) == {"docs@v1", "code@v1"}
-    assert "kg_nodes.native" not in _holds(out, MARK)
+    assert _holds(out, FILE) == [sources.SOURCES_FILE]
 
 
 def test_rows_of_an_entry_that_is_not_registered_any_more(w):
     corpus.delete_entry(w.client, "docs", "v1", prefix=w.prefix)
     assert _until(lambda: "docs@v1" not in w.entries())
     out, manifest = w.export()
-    assert "sources" not in manifest and _holds(out, "OPENTEXT") == []
+    assert "sources" not in manifest and _holds(out, "The port is") == []
 
 
 def test_without_sources_the_bundle_is_the_old_format(w):
@@ -258,7 +254,7 @@ def test_import_then_fetch_without_a_restart(w):
     # The importing side exports the public files again, and still not the others.
     again = w.tmp / "again"
     m = transfer.export_bundle(w.client, again, prefix=w.new_prefix, fmt="Native")
-    assert list(m["sources"]["entries"]) == ["docs@v1"] and _holds(again, MARK) == []
+    assert list(m["sources"]["entries"]) == ["docs@v1"] and _holds(again, FILE) == []
 
 
 def test_role_scope_and_toggle_apply_to_imported_sources(w):

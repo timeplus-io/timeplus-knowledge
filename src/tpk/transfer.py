@@ -17,8 +17,8 @@ kg_repos), so a partial export is a WHERE on each stream's dump and a partial
 import stages the bundle in throwaway streams and copies the matching rows.
 
 A bundle also carries the source files of the PUBLIC entries it holds (#108,
-`tpk.sources`), as one more file. For every other entry it holds neither
-source files nor the graph fields that can quote them (`_REDACTED`).
+`tpk.sources`), as one more file. For every other entry it never holds source
+files, but it does hold the whole graph: names, comments and docstrings.
 """
 
 import gzip
@@ -58,43 +58,14 @@ ARCHIVE_SUFFIX = ".tar.gz"
 # empty path so the Manage tab doesn't show a dead local path.
 _EXPORT_EXPR = {
     ("kg_repos", "path"): "if(github != '', '', path) AS path",
+    # A failed run's error can hold a line of the file it stopped at. Left out
+    # for every entry: a log row does not say if its entry was public then.
+    ("kg_ingest_log", "error"): "if(error = '', '', 'not exported') AS error",
 }
 
-# Fields that can quote the source text. graphify makes a `rationale` node of
-# every docstring and NOTE/WHY comment, with the text itself as the node's name;
-# `summary` can hold a docstring; a failed run's `error` can hold a line of the
-# file the extractor stopped at. Outside public entries these are replaced by
-# where the text is. A name over 120 bytes is prose, not a name.
-_IS_TEXT = "(kind = 'rationale' OR length(name) > 120 OR position(name, '\\n') > 0)"
-_REDACTED = {
-    ("kg_nodes", "name"): f"if({_IS_TEXT}, concat(kind, ' at line ', to_string(line_start)), name)",
-    ("kg_nodes", "qualified_name"): f"if({_IS_TEXT}, concat(file_path, '::', kind, '_', id), qualified_name)",
-    ("kg_nodes", "summary"): "''",
-    ("kg_nodes", "visibility"): "'internal'",
-    # Of no entry: a log row does not say if its entry was public at the time.
-    ("kg_ingest_log", "error"): "if(error = '', '', 'not exported')",
-}
-# A row is public when its entry is marked public NOW and, for a node, was when
-# it was ingested: a node of an entry that was made public later was made from
-# what was not public yet.
-_PUBLIC_ROW = {"kg_nodes": "(has(%(public)s, repo) AND visibility = 'public')"}
 
-
-def _export_select(stream: str, columns: list[str], table: str, where: str, public: list[str]) -> str:
-    """The SELECT an export dumps. Two levels, because an alias that is also a
-    column name replaces that column in every other expression of its SELECT."""
-    inner = [_select_expr(stream, c, public) for c in columns]
-    outer = [f"out_{c} AS {c}" if (stream, c) in _REDACTED else c for c in columns]
-    return f"SELECT {', '.join(outer)} FROM (SELECT {', '.join(inner)} FROM table({table}){where})"
-
-
-def _select_expr(stream: str, column: str, public: list[str]) -> str:
-    hidden = _REDACTED.get((stream, column))
-    if hidden is None:
-        return _EXPORT_EXPR.get((stream, column), column)
-    # `[]` has no element type for has(); with nothing public every row is hidden.
-    expr = f"if({_PUBLIC_ROW[stream]}, {column}, {hidden})" if public and stream in _PUBLIC_ROW else hidden
-    return f"{expr} AS out_{column}"
+def _select_expr(stream: str, column: str) -> str:
+    return _EXPORT_EXPR.get((stream, column), column)
 
 
 # SQL for a row's entry key, per stream -- the same identity
@@ -206,7 +177,7 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
         raise ExportChanged(
             f"the graph of {', '.join(sorted(half))} is not complete: an ingest or import is running, or "
             "stopped halfway. Try again when it has finished, reindex the entry, or leave it out of the export")
-    public = sorted(entry_key(e) for e in registry if e.visibility == "public")
+    public = {entry_key(e) for e in registry if e.visibility == "public"}
     manifest = {
         "bundle_version": BUNDLE_VERSION,
         "format": fmt,
@@ -225,10 +196,9 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
         # object; copy it out in chunks so a 300k-row stream never lands
         # wholly in memory.
         where, params = _entry_filter(stream, entries)
-        if public and stream in _PUBLIC_ROW:
-            params = {**params, "public": public}
         src = client.raw_stream(
-            _export_select(stream, cols, db.qualified(stream, prefix), where, public),
+            f"SELECT {', '.join(_select_expr(stream, c) for c in cols)}"
+            f" FROM table({db.qualified(stream, prefix)}){where}",
             parameters=params, fmt=fmt)
         with open(out / fname, "wb") as fh:
             shutil.copyfileobj(src, fh)
@@ -254,8 +224,8 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
         now = plan_sources(client, prefix, carried)
         still_public = {entry_key(e) for e in corpus.list_entries(client, prefix=prefix)
                         if e.visibility == "public"}
-        exported = set(public) if entries is None else set(public) & set(entries)
-        gone = exported - still_public
+        # The bundle marks these public, and an import would open them up.
+        gone = (public & asked) - still_public
         gone |= {k for k in carried
                  if not any(p.entry_key == k and p.included and p.commit == commits.get(k) for p in now)}
         after = ingest.graph_commits(client, prefix)

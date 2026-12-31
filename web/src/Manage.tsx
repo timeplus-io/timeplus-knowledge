@@ -216,6 +216,8 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   const planned = (exportPlan ?? []).filter((p) => exportScope === "all" || exportSel.has(p.entry_key));
   const withSources = planned.filter((p) => p.included);
   const withoutSources = planned.filter((p) => !p.included);
+  // Their graph goes into the file whole, comments included: said by name.
+  const notPublic = repos.filter((r) => r.visibility !== "public" && (exportScope === "all" || exportSel.has(r.entry_key)));
 
   function closeFetch() { if (fetchBusy) return; setFetching(null); setError(""); }
   async function fetchSources() {
@@ -671,12 +673,18 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                       )}
                       {planned.length === 0 && <div>No entry selected.</div>}
                     </div>
-                    <div className="tk-form-hint">
-                      Entries that are not public go in without source files and without comments or docstrings.
-                      {exportSources && withSources.length > 0 &&
-                        " A tpk from before this option refuses a file with source files; untick it for one of those."}
-                    </div>
+                    {exportSources && withSources.length > 0 && (
+                      <div className="tk-form-hint">
+                        A tpk from before this option refuses a file with source files; untick it for one of those.
+                      </div>
+                    )}
                   </>
+                )}
+                {notPublic.length > 0 && (
+                  <div className="tk-form-hint" data-testid="export-not-public">
+                    <strong>Not public:</strong> {notPublic.map((r) => r.entry_key).join(", ")}. The file holds the names,
+                    comments and docstrings in their graph, but no source files.
+                  </div>
                 )}
               </div>
 

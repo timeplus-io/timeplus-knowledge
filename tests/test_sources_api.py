@@ -134,6 +134,11 @@ def cli(w, monkeypatch):  # noqa: F811
 def test_cli_export_import_fetch(cli, w, monkeypatch):  # noqa: F811
     out = str(w.tmp / "b")
     text = cli("export", "--out", out)
+    told = "not public: code@v1. The bundle holds the names, comments and docstrings in their graph, but no source files"
+    assert told in text and text.index(told) < text.index("kg_nodes")
+    assert told in cli("export", "--out", out, "--no-sources")
+    assert "The bundle holds the names" not in cli("export", "--out", out, "-e", "docs@v1")
+    text = cli("export", "--out", out)
     assert "docs@v1" in text and "no: not public" in text and "source files of docs@v1: 1 files" in text
     assert text.index("source files:") < text.index("source files of docs@v1")
     cli("export", "--out", str(w.tmp / "b2"), "--no-sources")

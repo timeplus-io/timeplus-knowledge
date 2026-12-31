@@ -161,7 +161,8 @@ def export(
     ),
 ):
     """Export the ingested graph + corpus registry to a portable bundle, with
-    the source files of the PUBLIC entries. Other entries' files never go in."""
+    the source files of the PUBLIC entries. Other entries' files never go in;
+    the names, comments and docstrings in their graph do."""
     from tpk import transfer
 
     client = db.get_client(Settings.from_env())
@@ -173,6 +174,11 @@ def export(
         unknown = sorted(set(entries) - known)
         if unknown:
             raise typer.BadParameter(f"unknown corpus entries: {', '.join(unknown)}")
+    private = [entry_key(e) for e in corpus.list_entries(client, prefix=prefix)
+               if e.visibility != "public" and (entries is None or entry_key(e) in entries)]
+    if private:
+        typer.echo(f"not public: {', '.join(private)}. The bundle holds the names, comments and docstrings "
+                   "in their graph, but no source files")
     expected = None
     if not no_sources:
         plans = transfer.plan_sources(client, prefix, entries)
