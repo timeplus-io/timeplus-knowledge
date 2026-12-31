@@ -166,12 +166,29 @@ def checkout_root() -> Path:
     )).expanduser()
 
 
+def managed_repo_path(cfg: RepoConfig) -> Path:
+    """The entry's folder in the checkout cache. An entry without a ref gets
+    `@local`, which no ref can be."""
+    return checkout_root() / cfg.name / (cfg.ref.replace("/", "_") or "@local")
+
+
 def resolved_repo_path(cfg: RepoConfig) -> Path:
     """The tree ingest scans and read_source quotes from."""
-    if cfg.github:
-        return checkout_root() / cfg.name / cfg.ref.replace("/", "_")
-    assert cfg.path is not None  # load_repos enforces path xor github
+    if cfg.github or cfg.path is None:
+        return managed_repo_path(cfg)
     return cfg.path
+
+
+def sources_max_bytes() -> int:
+    """Total size of the source files one bundle may carry (#108), checked on
+    export and on import: env TPK_SOURCES_MAX_MB > [server].sources_max_mb > 1024."""
+    return setting("TPK_SOURCES_MAX_MB", "server", "sources_max_mb", 1024, cast=int) * 1024 * 1024
+
+
+def sources_max_files() -> int:
+    """Number of source files one bundle may carry: env TPK_SOURCES_MAX_FILES >
+    [server].sources_max_files > 100000."""
+    return setting("TPK_SOURCES_MAX_FILES", "server", "sources_max_files", 100_000, cast=int)
 
 
 def repo_paths(repos: dict[str, RepoConfig]) -> dict[str, Path]:

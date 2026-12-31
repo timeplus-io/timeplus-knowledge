@@ -1,0 +1,607 @@
+"""Source files that travel with a corpus, or are fetched for it (#108).
+
+A corpus bundle holds the graph. `read_source` also needs the text, at the
+commit the graph was made from (its start lines are wrong for any other). A
+deployment that only imported a corpus gets the text in one of two ways:
+
+* the export carries the text files of PUBLIC entries (`plan_export`,
+  `pack_sources` here; `check_sources`, `stage_sources` on import);
+* `fetch_sources` gets an entry's checkout from GitHub with this deployment's
+  own access, without a new ingest.
+
+Two rules shape this module:
+
+* The sources of an entry that is not public never go into a bundle. There is
+  no option for it, and in doubt an entry is left out, with a reason.
+* A bundle is untrusted. Its files are checked in full before the first one is
+  written, are written as plain non-executable files into a new folder, and
+  never include anything git would read as configuration.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import unicodedata
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from tpk import fetch
+from tpk.config import (
+    RepoConfig, entry_key, managed_repo_path, resolved_repo_path, sources_max_bytes,
+    sources_max_files,
+)
+
+# The name is the message a tpk from before #108 shows when it refuses an
+# archive with sources: "archive contains files the manifest does not list:
+# ['sources-need-a-newer-tpk.tar']".
+SOURCES_FILE = "sources-need-a-newer-tpk.tar"
+MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_PATH_BYTES = 1024
+MAX_NAME_BYTES = 255
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_GITHUB_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+class BadBundle(ValueError):
+    """The archive is not a bundle this version will load."""
+
+
+class SourcesError(RuntimeError):
+    """Written for the person who started the export or the fetch."""
+
+
+# -- names ------------------------------------------------------------------
+
+def _is_git_dir_name(part: str) -> bool:
+    """`.git`, also in the spellings a file system may fold onto it."""
+    plain = "".join(c for c in unicodedata.normalize("NFKC", part) if unicodedata.category(c) != "Cf")
+    return plain.rstrip(" .").casefold() in (".git", "git~1")
+
+
+def unsafe_path(path: str) -> str | None:
+    """Why `path` may not be a file inside an entry's folder; None if it may."""
+    if not isinstance(path, str) or not path:
+        return "is empty"
+    if path.startswith("/"):
+        return "is absolute"
+    if any(unicodedata.category(c) in ("Cc", "Cs") for c in path) or "\\" in path:
+        return "has characters that are not allowed"
+    raw = path.encode()
+    if len(raw) > MAX_PATH_BYTES:
+        return "is too long"
+    for part in path.split("/"):
+        if part in ("", ".", ".."):
+            return "leaves its folder"
+        if _is_git_dir_name(part):
+            return "names a git folder"
+        if len(part.encode()) > MAX_NAME_BYTES:
+            return "is too long"
+    return None
+
+
+def _fold(path: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+
+
+def colliding(paths) -> set[str]:
+    """Paths that are one file on a file system that ignores case (or Unicode
+    form), or a file where another path needs a folder."""
+    files: dict[str, list[str]] = {}
+    folders: set[str] = set()
+    for p in paths:
+        f = _fold(p)
+        files.setdefault(f, []).append(p)
+        parts = f.split("/")
+        folders.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    return {p for f, ps in files.items() if len(ps) > 1 or f in folders for p in ps}
+
+
+def unsafe_entry(cfg: RepoConfig) -> str | None:
+    """Why a registry row from a bundle may not be loaded; None if it may.
+    `name` and `ref` become folder names, `github` becomes a URL that is asked
+    for with this deployment's token."""
+    name, ref = cfg.name, cfg.ref
+    if not name or name in (".", "..") or "/" in name or "@" in name or unsafe_path(name):
+        return f"entry name {name!r} is not allowed"
+    if ref and (ref.startswith("-") or unsafe_path(ref) or any(c.isspace() for c in ref)
+                or any(p.startswith(".") for p in ref.split("/"))):
+        return f"ref {ref!r} of {name!r} is not allowed"
+    if cfg.github and not _GITHUB_RE.match(cfg.github):
+        return f"GitHub source {cfg.github!r} of {name!r} is not org/repo"
+    if cfg.github and not ref:
+        return f"{name!r} has a GitHub source but no ref"
+    return None
+
+
+# -- which commit is on disk ------------------------------------------------
+
+def parse_commit(git_sha: str | None) -> str | None:
+    """The commit in a `kg_ingest_log.git_sha` value ("<sha> (<ref>)")."""
+    first = (git_sha or "").split(" ", 1)[0]
+    return first if _COMMIT_RE.match(first) else None
+
+
+def _marker_path(folder: Path) -> Path:
+    # Beside the folder, not in it. "@" is not allowed in a ref, so no entry's
+    # folder can have this name.
+    return folder.with_name(folder.name + "@source.json")
+
+
+def _read_marker(folder: Path) -> dict:
+    try:
+        data = json.loads(_marker_path(folder).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def folder_commit(folder: Path) -> str | None:
+    """The commit of the files in `folder`, without starting git (the Manage
+    tab asks for every entry every few seconds). None: not known."""
+    git = folder / ".git"
+    if not git.exists():
+        return parse_commit(_read_marker(folder).get("commit"))
+    try:
+        head = (git / "HEAD").read_text().strip()
+        if not head.startswith("ref: "):
+            return parse_commit(head)
+        ref = head[5:]
+        if (git / ref).is_file():
+            return parse_commit((git / ref).read_text().strip())
+        for line in (git / "packed-refs").read_text().splitlines():
+            if line.endswith(" " + ref):
+                return parse_commit(line)
+    except (OSError, UnicodeDecodeError):
+        pass
+    return None
+
+
+def has_files(folder) -> bool:
+    """A checkout is there. Docker creates an EMPTY directory for a missing
+    bind-mount source and a failed fetch can leave only `.git`, so neither
+    counts."""
+    try:
+        return any(not p.name.startswith(".") for p in Path(folder).iterdir())
+    except OSError:
+        return False
+
+
+def source_state(cfg: RepoConfig, graph_commit: str | None) -> str:
+    """missing | ok | other (files of another commit than the graph) |
+    unverified (files are there, one of the two commits is not known)."""
+    folder = resolved_repo_path(cfg)
+    if not has_files(folder):
+        return "missing"
+    on_disk = folder_commit(folder)
+    if not on_disk or not graph_commit:
+        return "unverified"
+    return "ok" if on_disk == graph_commit else "other"
+
+
+def _same_folder(a: Path, b: Path) -> bool:
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _overlap(a: Path, b: Path) -> bool:
+    a, b = a.resolve(), b.resolve()
+    return any(_same_folder(a, p) for p in (b, *b.parents)) or \
+        any(_same_folder(b, p) for p in (a, *a.parents))
+
+
+def shares_folder_with(cfg: RepoConfig, entries) -> str | None:
+    """Another entry kept in the same folder: `a/b` and `a_b` are different
+    refs and one folder name. Its readers would get this entry's files."""
+    folder = managed_repo_path(cfg)
+    for other in entries:
+        if entry_key(other) != entry_key(cfg) and _same_folder(folder, resolved_repo_path(other)):
+            return entry_key(other)
+    return None
+
+
+# -- export -----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SourcePlan:
+    """Whether an export carries one entry's sources, and why not."""
+    entry_key: str
+    included: bool
+    reason: str = ""
+    commit: str = ""
+    folder: Path | None = field(default=None, repr=False)
+    from_git: bool = True
+
+
+def _git(folder: Path, *args: str, **kw) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    return subprocess.run(["git", "-C", str(folder), *args], capture_output=True, env=env, **kw)
+
+
+def _plan_one(cfg: RepoConfig, all_entries, commit: str | None) -> SourcePlan:
+    key = entry_key(cfg)
+
+    def no(reason: str) -> SourcePlan:
+        return SourcePlan(key, False, reason)
+
+    if cfg.visibility != "public":
+        return no("not public")
+    folder = resolved_repo_path(cfg)
+    for other in all_entries:
+        if other.visibility == "public":
+            continue
+        if cfg.github and (other.github.casefold(), other.ref) == (cfg.github.casefold(), cfg.ref):
+            return no(f"{entry_key(other)} has the same source and is not public")
+        if _overlap(folder, resolved_repo_path(other)):
+            return no(f"its folder overlaps with {entry_key(other)}, which is not public")
+    if not has_files(folder):
+        return no("its source files are not on this server")
+    if commit is None:
+        return no("the commit of its graph is not recorded")
+    if cfg.github and not (folder / ".git").exists():
+        # Came with a bundle itself: plain files plus a marker.
+        marker = _read_marker(folder)
+        if marker.get("github") != cfg.github or marker.get("commit") != commit:
+            return no("its files are not known to match the graph")
+        return SourcePlan(key, True, "", commit, folder, from_git=False)
+    try:
+        if cfg.github:
+            url = _git(folder, "config", "--get", "remote.origin.url").stdout.decode().strip()
+            if not fetch.same_remote(url, fetch.clone_url(cfg.github)):
+                return no("its folder is a checkout of another repository")
+        if _git(folder, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
+            return no(f"the checkout does not have commit {commit[:12]} of its graph; reindex the entry")
+    except OSError as exc:
+        return no(f"git is not available: {exc}")
+    return SourcePlan(key, True, "", commit, folder)
+
+
+def plan_export(entries, commits: dict[str, str], selected=None) -> list[SourcePlan]:
+    """One plan per entry (of `selected`, when given), in registry order.
+    `entries` is always the WHOLE registry: an entry outside the selection can
+    still be the private owner of a folder."""
+    wanted = None if selected is None else set(selected)
+    return [_plan_one(e, entries, commits.get(entry_key(e))) for e in entries
+            if wanted is None or entry_key(e) in wanted]
+
+
+def _git_files(plan: SourcePlan, skipped: dict[str, int]):
+    """(path, content) of the regular files in the COMMIT, not in the working
+    tree: local edits and untracked files (an .env) are never read."""
+    out = _git(plan.folder, "ls-tree", "-r", "-l", "-z", plan.commit)
+    if out.returncode != 0:
+        raise SourcesError(f"{plan.entry_key}: git ls-tree failed: {out.stderr.decode(errors='replace')[-300:]}")
+    blobs: list[tuple[str, str]] = []
+    for rec in out.stdout.split(b"\0"):
+        if not rec:
+            continue
+        meta, raw = rec.split(b"\t", 1)
+        mode, _, oid, size = meta.split()
+        if mode not in (b"100644", b"100755"):
+            skipped["links"] += 1          # symbolic links and submodules
+            continue
+        try:
+            path = raw.decode()
+        except UnicodeDecodeError:
+            path = ""
+        if unsafe_path(path):
+            skipped["names"] += 1
+        elif int(size) > MAX_FILE_BYTES:
+            skipped["too_large"] += 1
+        else:
+            blobs.append((path, oid.decode()))
+    clash = colliding(p for p, _ in blobs)
+    skipped["names"] += len(clash)
+    blobs = [b for b in blobs if b[0] not in clash]
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    proc = subprocess.Popen(["git", "-C", str(plan.folder), "cat-file", "--batch"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=env)
+    try:
+        for path, oid in blobs:
+            proc.stdin.write(oid.encode() + b"\n")
+            proc.stdin.flush()
+            head = proc.stdout.readline().split()
+            if len(head) != 3 or head[1] != b"blob":
+                raise SourcesError(f"{plan.entry_key}: git could not read {path}")
+            data = proc.stdout.read(int(head[2]))
+            proc.stdout.read(1)
+            yield path, data
+    finally:
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.wait()
+
+
+def _folder_files(plan: SourcePlan, skipped: dict[str, int]):
+    """(path, content) of files that came with a bundle (no git here)."""
+    found = []
+    for root, dirs, names in os.walk(plan.folder):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(root, d)))
+        for name in sorted(names):
+            p = Path(root) / name
+            rel = p.relative_to(plan.folder).as_posix()
+            if p.is_symlink() or not p.is_file():
+                skipped["links"] += 1
+            elif unsafe_path(rel):
+                skipped["names"] += 1
+            elif p.stat().st_size > MAX_FILE_BYTES:
+                skipped["too_large"] += 1
+            else:
+                found.append((rel, p))
+    clash = colliding(r for r, _ in found)
+    skipped["names"] += len(clash)
+    for rel, p in found:
+        if rel not in clash:
+            yield rel, p.read_bytes()
+
+
+def pack_sources(plans, out_file: Path) -> dict | None:
+    """Write the text files of every included plan into one tar; returns the
+    manifest's `sources` section, or None (and no file) when there are none."""
+    max_bytes, max_files = sources_max_bytes(), sources_max_files()
+    total_files = total_bytes = 0
+    section: dict[str, dict] = {}
+    with tarfile.open(out_file, "w", format=tarfile.PAX_FORMAT) as tar:
+        for plan in plans:
+            if not plan.included:
+                continue
+            skipped = {"binary": 0, "too_large": 0, "links": 0, "names": 0}
+            folder, files, size = str(len(section)), 0, 0
+            for path, data in (_git_files if plan.from_git else _folder_files)(plan, skipped):
+                if b"\0" in data:
+                    skipped["binary"] += 1
+                    continue
+                files, size = files + 1, size + len(data)
+                if total_files + files > max_files or total_bytes + size > max_bytes:
+                    raise SourcesError(
+                        f"the source files are over the limit of {max_files} files / "
+                        f"{max_bytes // (1024 * 1024)} MB (reached at {plan.entry_key}). Export fewer "
+                        "entries, leave the sources out, or raise TPK_SOURCES_MAX_FILES / "
+                        "TPK_SOURCES_MAX_MB here and on the importing side")
+                info = tarfile.TarInfo(f"{folder}/{path}")
+                info.size, info.mode = len(data), 0o644
+                tar.addfile(info, _Bytes(data))
+            if files:
+                total_files, total_bytes = total_files + files, total_bytes + size
+                section[plan.entry_key] = {"folder": folder, "commit": plan.commit, "files": files,
+                                           "bytes": size, "skipped": skipped}
+    if not section:
+        out_file.unlink()
+        return None
+    return {"file": SOURCES_FILE, "entries": section}
+
+
+class _Bytes:
+    def __init__(self, data: bytes):
+        self._data, self._at = memoryview(data), 0
+
+    def read(self, n: int = -1) -> bytes:
+        end = len(self._data) if n < 0 else self._at + n
+        out = self._data[self._at:end]
+        self._at += len(out)
+        return bytes(out)
+
+
+# -- import -----------------------------------------------------------------
+
+class GuardedReader:
+    """File object for `tarfile` that refuses to be read past `max_bytes`, and
+    any single read over 16 MB: tarfile loads an extended header in one piece,
+    whatever size it claims."""
+
+    MAX_READ = 16 * 1024 * 1024
+
+    def __init__(self, fh, max_bytes: int):
+        self._fh, self._max = fh, max_bytes
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0 or n > self.MAX_READ:
+            raise BadBundle("archive has an oversized header")
+        if self._fh.tell() + n > self._max + self.MAX_READ:
+            raise BadBundle("archive unpacks to more than its size allows")
+        return self._fh.read(n)
+
+    def seek(self, pos: int, whence: int = 0) -> int:
+        if whence == 0 and pos > self._max + self.MAX_READ:
+            raise BadBundle("archive unpacks to more than its size allows")
+        return self._fh.seek(pos, whence)
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def close(self) -> None:
+        self._fh.close()
+
+
+def is_plain_file(m: tarfile.TarInfo) -> bool:
+    return m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not m.issparse()
+
+
+def section_entries(manifest: dict) -> dict[str, dict]:
+    """The manifest's `sources` entries, with their types checked."""
+    section = manifest.get("sources")
+    if section is None:
+        return {}
+    ok = isinstance(section, dict) and section.get("file") == SOURCES_FILE \
+        and isinstance(section.get("entries"), dict)
+    entries = section["entries"] if ok else {}
+    for info in entries.values():
+        ok = ok and isinstance(info, dict) and isinstance(info.get("folder"), str) \
+            and re.fullmatch(r"[0-9]{1,6}", info["folder"]) is not None \
+            and isinstance(info.get("commit"), str) and parse_commit(info["commit"]) is not None \
+            and type(info.get("files")) is int and type(info.get("bytes")) is int
+    if not ok or len({i["folder"] for i in entries.values()}) != len(entries):
+        raise BadBundle("malformed manifest: sources")
+    return entries
+
+
+def _open_sources(tar_file: Path) -> tarfile.TarFile:
+    size = tar_file.stat().st_size
+    return tarfile.open(fileobj=GuardedReader(open(tar_file, "rb"), size), mode="r:")
+
+
+def check_sources(tar_file: Path, entries: dict[str, dict]) -> None:
+    """Check every file in the bundle's sources tar; raises BadBundle. Nothing
+    is written, and nothing may be written before this has passed."""
+    max_bytes, max_files = sources_max_bytes(), sources_max_files()
+    keys = {info["folder"]: key for key, info in entries.items()}
+    paths: dict[str, list[str]] = {f: [] for f in keys}
+    sizes = dict.fromkeys(keys, 0)
+    count = total = 0
+    try:
+        with _open_sources(tar_file) as tar:
+            while (m := tar.next()) is not None:
+                tar.members = []           # do not keep a header object per file
+                count, total = count + 1, total + max(m.size, 0)
+                if count > max_files or total > max_bytes:
+                    raise BadBundle(
+                        f"source files are over the limit of {max_files} files / "
+                        f"{max_bytes // (1024 * 1024)} MB (TPK_SOURCES_MAX_FILES, TPK_SOURCES_MAX_MB)")
+                if not is_plain_file(m):
+                    raise BadBundle(f"source file {m.name!r} is not a regular file")
+                folder, _, path = m.name.partition("/")
+                if folder not in keys:
+                    raise BadBundle(f"source file {m.name!r} belongs to no entry")
+                if why := unsafe_path(path):
+                    raise BadBundle(f"source file {m.name!r} {why}")
+                if m.size > MAX_FILE_BYTES:
+                    raise BadBundle(f"source file {m.name!r} is over {MAX_FILE_BYTES // (1024 * 1024)} MB")
+                paths[folder].append(path)
+                sizes[folder] += m.size
+    except (tarfile.TarError, OSError, EOFError, UnicodeError) as exc:
+        raise BadBundle(f"cannot read the source files: {exc}") from exc
+    for folder, key in keys.items():
+        if clash := colliding(paths[folder]):
+            raise BadBundle(f"source files of {key} have the same name apart from case: "
+                            + ", ".join(sorted(clash)[:4]))
+        if (len(paths[folder]), sizes[folder]) != (entries[key]["files"], entries[key]["bytes"]):
+            raise BadBundle(f"source files of {key} are not the ones its manifest announces")
+
+
+def _sibling(folder: Path, what: str) -> Path:
+    return folder.with_name(f"{folder.name}@{what}-{uuid.uuid4().hex[:8]}")
+
+
+def stage_sources(tar_file: Path, entries: dict[str, dict], folders: dict[str, Path]) -> dict[str, Path]:
+    """Unpack the files of the entries in `folders` ({key: final folder}) into
+    new folders beside them. Call after `check_sources`."""
+    by_folder = {info["folder"]: key for key, info in entries.items() if key in folders}
+    staged: dict[str, Path] = {}
+    try:
+        for key in by_folder.values():
+            staged[key] = _sibling(folders[key], "new")
+            staged[key].mkdir(parents=True)
+        with _open_sources(tar_file) as tar:
+            while (m := tar.next()) is not None:
+                tar.members = []
+                folder, _, path = m.name.partition("/")
+                if folder not in by_folder:
+                    continue
+                target = staged[by_folder[folder]] / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # O_EXCL: never through something that is already there.
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                with os.fdopen(fd, "wb") as out, tar.extractfile(m) as src:
+                    shutil.copyfileobj(src, out)
+    except BaseException:
+        discard(staged)
+        raise
+    return staged
+
+
+def discard(staged: dict[str, Path]) -> None:
+    for folder in staged.values():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def install(new: Path, folder: Path, marker: dict | None) -> None:
+    """Put `new` in the place of `folder`; on failure `folder` stays as it was."""
+    old = None
+    if folder.exists() or folder.is_symlink():
+        old = _sibling(folder, "old")
+        os.rename(folder, old)
+    try:
+        os.rename(new, folder)
+    except OSError:
+        if old is not None:
+            os.rename(old, folder)
+        raise
+    if marker is None:
+        _marker_path(folder).unlink(missing_ok=True)
+    else:
+        _marker_path(folder).write_text(json.dumps(marker))
+    if old is not None:
+        old.unlink() if old.is_symlink() else shutil.rmtree(old, ignore_errors=True)
+
+
+def install_bundled(cfg: RepoConfig, new: Path, commit: str) -> None:
+    folder = managed_repo_path(cfg)
+    if folder_commit(folder) == commit and (folder / ".git").exists():
+        shutil.rmtree(new, ignore_errors=True)   # a full checkout of the same commit is better
+        return
+    install(new, folder, {"commit": commit, "github": cfg.github, "from": "bundle"})
+
+
+def drop_outdated(cfg: RepoConfig, commit: str | None) -> bool:
+    """Remove files an EARLIER bundle brought once the graph is of another
+    commit: their lines no longer match. A git checkout is left alone."""
+    folder = managed_repo_path(cfg)
+    on_disk = _read_marker(folder).get("commit")
+    if on_disk is None or on_disk == commit or (folder / ".git").exists():
+        return False
+    shutil.rmtree(folder, ignore_errors=True)
+    _marker_path(folder).unlink(missing_ok=True)
+    return True
+
+
+# -- fetch ------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FetchResult:
+    entry_key: str
+    commit: str
+    fetched: bool      # False: the right files were already here
+    verified: bool     # the graph records its commit, and this is it
+
+    def summary(self) -> str:
+        if not self.fetched:
+            return f"source files were already here (commit {self.commit[:12]})"
+        if self.verified:
+            return f"source files fetched (commit {self.commit[:12]})"
+        return (f"source files fetched (commit {self.commit[:12]}); the graph does not record its "
+                "commit, so line numbers may be off")
+
+
+def fetch_sources(cfg: RepoConfig, graph_commit: str | None, entries=()) -> FetchResult:
+    """Get the files of `cfg` at the commit its graph was made from, with this
+    deployment's own GitHub access. The graph is not touched. Raises
+    SourcesError with a message for the person who asked."""
+    key = entry_key(cfg)
+    if not cfg.github:
+        raise SourcesError(f"{key} has no GitHub source to fetch from; it was indexed from a local folder")
+    if why := unsafe_entry(cfg):
+        raise SourcesError(why)
+    if other := shares_folder_with(cfg, entries):
+        raise SourcesError(f"{key} and {other} would use the same folder on this server")
+    folder = managed_repo_path(cfg)
+    if graph_commit and (folder / ".git").exists() and has_files(folder) \
+            and folder_commit(folder) == graph_commit:
+        return FetchResult(key, graph_commit, fetched=False, verified=True)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    new = _sibling(folder, "new")
+    try:
+        commit = fetch.checkout_commit(cfg, graph_commit, new)
+        install(new, folder, None)
+    except fetch.FetchError as exc:
+        raise SourcesError(f"could not fetch {key}: {exc}") from exc
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+    return FetchResult(key, commit, fetched=True, verified=graph_commit is not None)

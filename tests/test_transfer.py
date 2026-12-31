@@ -11,7 +11,7 @@ import pytest
 
 from conftest import requires_timeplus
 from tpk import corpus, db, transfer
-from tpk.config import RepoConfig
+from tpk.config import RepoConfig, managed_repo_path
 from tpk.model import EDGE_COLUMNS, NODE_COLUMNS, Edge, Node, edge_rows, node_rows
 
 pytestmark = requires_timeplus
@@ -280,7 +280,26 @@ def test_export_strips_local_path_when_github_set(tp, tmp_path):
     _wait_count(client, prefix, "kg_repos", 2)
     entries = {e.name: e for e in corpus.list_entries(client, prefix=prefix)}
     assert entries["gh"].path is None          # github entry: path dropped
-    assert entries["local"].path == Path("/home/me/local")   # dev-mode entry keeps its path
+    # A bundle cannot name a folder on this server (#108): the entry gets its own.
+    assert entries["local"].path == managed_repo_path(entries["local"])
+
+    # ... unless this deployment already uses that very folder for that entry.
+    corpus.upsert_entry(client, RepoConfig(name="local", ref="", path=Path("/home/me/local")), prefix=prefix)
+    _until(lambda: _local_path(client, prefix) == Path("/home/me/local"))
+    transfer.import_bundle(client, tmp_path / "bundle", prefix=prefix, replace=True)
+    assert _until(lambda: _local_path(client, prefix) == Path("/home/me/local"))
+
+
+def _local_path(client, prefix):
+    return next((e.path for e in corpus.list_entries(client, prefix=prefix) if e.name == "local"), None)
+
+
+def _until(fn, timeout=5.0):
+    import time
+    deadline = time.monotonic() + timeout
+    while not fn() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return fn()
 
 
 def test_ingest_log_order_survives_import(tp, tmp_path):

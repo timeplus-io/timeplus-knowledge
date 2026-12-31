@@ -154,8 +154,14 @@ def export(
         help="Only this corpus entry (name@ref, or name for a local-path entry); repeatable. "
              "Default: the whole corpus.",
     ),
+    no_sources: bool = typer.Option(
+        False, "--no-sources",
+        help="Leave out the source files of public entries (a tpk from before source export "
+             "refuses an archive with them).",
+    ),
 ):
-    """Export the ingested graph + corpus registry to a portable bundle."""
+    """Export the ingested graph + corpus registry to a portable bundle, with
+    the source files of the PUBLIC entries. Other entries' files never go in."""
     from tpk import transfer
 
     client = db.get_client(Settings.from_env())
@@ -166,11 +172,27 @@ def export(
         unknown = sorted(set(entries) - known)
         if unknown:
             raise typer.BadParameter(f"unknown corpus entries: {', '.join(unknown)}")
-    manifest = transfer.export_bundle(client, out, prefix=prefix, fmt=fmt, entries=entries)
+    expected = None
+    if not no_sources:
+        plans = transfer.plan_sources(client, prefix, entries)
+        expected = {p.entry_key for p in plans if p.included}
+        typer.echo("source files:")
+        for p in plans:
+            typer.echo(f"  {p.entry_key:35s} " + ("yes" if p.included else f"no: {p.reason}"))
+    try:
+        manifest = transfer.export_bundle(client, out, prefix=prefix, fmt=fmt, entries=entries,
+                                          include_sources=not no_sources, only_sources=expected)
+    except (transfer.ExportChanged, transfer.SourcesError) as exc:
+        typer.echo(f"export failed: {exc}", err=True)
+        raise typer.Exit(1)
     for stream, info in manifest["streams"].items():
         typer.echo(f"{stream:16s} {info['rows']:>9} rows -> {info['file']}")
     scope = "partial" if manifest.get("partial") else "whole corpus"
     typer.echo(f"entries ({scope}): {', '.join(manifest['entries']) or '(none)'}")
+    for key, info in manifest.get("sources", {}).get("entries", {}).items():
+        left_out = ", ".join(f"{n} {what.replace('_', ' ')}" for what, n in info["skipped"].items() if n)
+        typer.echo(f"source files of {key}: {info['files']} files, {info['bytes'] / 1e6:.1f} MB"
+                   + (f" (left out: {left_out})" if left_out else ""))
     typer.echo(f"bundle written to {out}")
 
 
@@ -200,15 +222,55 @@ def import_bundle(
             if unknown:
                 raise typer.BadParameter(
                     f"bundle does not contain: {', '.join(unknown)} (it has: {', '.join(listed) or 'none'})")
-    manifest = transfer.import_bundle(client, src, prefix=prefix, replace=replace, entries=entries)
+    try:
+        manifest = transfer.import_bundle(client, src, prefix=prefix, replace=replace, entries=entries)
+    except (transfer.BadBundle, transfer.SourcesError) as exc:
+        typer.echo(f"import failed: {exc}", err=True)
+        raise typer.Exit(1)
     for stream, info in manifest["streams"].items():
         typer.echo(f"{stream:16s} loaded {info['rows']:>9} rows"
                    + (" (filtered)" if entries else ""))
     if entries:
         typer.echo(f"entries loaded: {', '.join(entries)}")
     typer.echo("import complete")
-    typer.echo("note: a bundle holds the graph, not the source files. Without a checkout on this "
-               "host read_source has nothing to read; see 'After an import' in the README.")
+    if manifest["kept_private"]:
+        typer.echo(f"still private here, although public in the bundle: {', '.join(manifest['kept_private'])}")
+    if manifest["loaded_sources"]:
+        typer.echo(f"source files loaded: {', '.join(manifest['loaded_sources'])}")
+    typer.echo("note: a bundle holds source files of public entries only. For the others, "
+               "`tpk fetch-sources -e <name@ref>` gets them with this host's GitHub access; "
+               "see 'After an import' in the README.")
+
+
+@app.command(name="fetch-sources")
+def fetch_sources_cmd(
+    entry: list[str] = typer.Option(
+        ..., "--entry", "-e", help="Corpus entry (name@ref); repeatable",
+    ),
+):
+    """Get the source files of an entry from GitHub, at the commit its graph was
+    made from, without a new ingest. A private repository needs GITHUB_TOKEN.
+    Run it where the server's checkout directory is (TPK_CHECKOUT_DIR)."""
+    from tpk import sources
+    from tpk.ingest import graph_commits
+
+    client = db.get_client(Settings.from_env())
+    prefix = setting("TPK_STREAM_PREFIX", "db", "stream_prefix", "")
+    entries = corpus.list_entries(client, prefix=prefix)
+    by_key = {entry_key(e): e for e in entries}
+    unknown = sorted(set(entry) - set(by_key))
+    if unknown:
+        raise typer.BadParameter(f"unknown corpus entries: {', '.join(unknown)}")
+    commits = graph_commits(client, prefix)
+    failed = False
+    for key in dict.fromkeys(entry):
+        try:
+            typer.echo(f"{key}: {sources.fetch_sources(by_key[key], commits.get(key), entries).summary()}")
+        except sources.SourcesError as exc:
+            failed = True
+            typer.echo(str(exc), err=True)
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command(name="eval")

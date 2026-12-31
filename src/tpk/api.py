@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 import tpk.auth as auth_mod
-from tpk import corpus, db, transfer
+from tpk import corpus, db, sources, transfer
 from tpk.auth import AuthLayer, User
 from tpk.config import RepoConfig, Settings, config_path, entry_key, load_llm, setting
 from tpk import ingest as ingest_mod
@@ -164,8 +164,9 @@ IMPORT_ENTRY_KEY = "corpus import"
 class JobManager:
     """One worker thread; jobs use their own DB client (never the KG's).
 
-    Two job kinds share the queue: `ingest` (one corpus entry) and `import`
-    (a whole bundle, #102). Running them on the same single worker is what
+    Three job kinds share the queue: `ingest` (one corpus entry), `import`
+    (a whole bundle, #102) and `fetch` (an entry's source files without an
+    ingest, #108). Running them on the same single worker is what
     serialises an import against ingests already queued; the API refuses to
     *submit* an import while anything is active (409), so an import never
     drops a stream a UI-started ingest is writing into. (A `tpk ingest`
@@ -217,6 +218,10 @@ class JobManager:
             self.jobs[job_id]["entries"] = list(entries) if entries is not None else None
         return job_id
 
+    def submit_fetch(self, cfg: RepoConfig) -> str:
+        """Get the source files of `cfg` at its graph's commit (#108)."""
+        return self._submit("fetch", entry_key(cfg), cfg)
+
     def has_active(self) -> bool:
         with self._jobs_lock:
             return any(j["status"] in ("queued", "running") for j in self.jobs.values())
@@ -247,9 +252,23 @@ class JobManager:
                 rec["streams"] = streams
                 rec["nodes"] = streams.get("kg_nodes", 0)
                 rec["edges"] = streams.get("kg_edges", 0)
+                rec["sources"] = manifest["loaded_sources"]
+                rec["kept_private"] = manifest["kept_private"]
                 rec["status"] = "ok"
         finally:
             shutil.rmtree(bundle_dir, ignore_errors=True)
+
+    def _run_fetch(self, rec: dict, cfg: RepoConfig):
+        with self._jobs_lock:
+            rec["phase"] = "fetch"
+            rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+        client = db.get_client(Settings.from_env())
+        got = sources.fetch_sources(
+            cfg, ingest_mod.graph_commits(client, self.prefix).get(entry_key(cfg)),
+            corpus.list_entries(client, prefix=self.prefix))
+        with self._jobs_lock:
+            rec["message"] = got.summary()
+            rec["status"] = "ok"
 
     def _run(self):
         while True:
@@ -260,6 +279,9 @@ class JobManager:
             try:
                 if kind == "import":
                     self._run_import(rec, *payload)
+                    continue
+                if kind == "fetch":
+                    self._run_fetch(rec, payload)
                     continue
                 cfg = payload
                 client = db.get_client(Settings.from_env())
@@ -288,6 +310,10 @@ class JobManager:
                     rec["status"] = result.status  # "ok" | "failed"
                     if result.status == "failed":
                         rec["error"] = "ingest failed; see server logs"
+            except (sources.SourcesError, sources.BadBundle) as exc:
+                with self._jobs_lock:
+                    rec["status"] = "failed"
+                    rec["error"] = str(exc)     # written for the person who reads it
             except Exception as exc:
                 with self._jobs_lock:
                     rec["status"] = "failed"
@@ -401,6 +427,7 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
             ).result_rows
         )
         last = ingest_mod.latest_status(client, prefix=prefix)
+        commits = ingest_mod.graph_commits(client, prefix)
         out = []
         for e in entries:
             key = entry_key(e)
@@ -413,6 +440,8 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
                 "node_count": counts.get(key, 0),
                 "last_status": status, "last_sha": sha,
                 "last_time": str(t) if t else None,
+                # missing | ok | other | unverified (#108)
+                "sources": sources.source_state(e, commits.get(key)),
             })
         return out
 
@@ -443,6 +472,17 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
             raise HTTPException(404, "no such corpus entry")
         return {"job_id": jobs.submit(cfg)}
 
+    @router.post("/repos/fetch-sources")
+    def fetch_repo_sources(body: EntryRef, actor: User = Depends(auth.require_cap(auth_mod.CAP_CORPUS_MANAGE))):
+        """Get the entry's source files from GitHub at the commit its graph was
+        made from, with this server's own token, as a job (#108). No ingest."""
+        cfg = corpus.find_entry(_client(), body.name, body.ref, prefix=prefix)
+        if cfg is None:
+            raise HTTPException(404, "no such corpus entry")
+        if not cfg.github:
+            raise HTTPException(422, f"{entry_key(cfg)} has no GitHub source to fetch from")
+        return {"job_id": jobs.submit_fetch(cfg)}
+
     @router.get("/ingest-log")
     def api_ingest_log(limit: int = Query(50, ge=1, le=200), entry: str | None = None,
                        actor: User = Depends(auth.require_cap(auth_mod.CAP_CORPUS_VIEW))):
@@ -456,13 +496,26 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
     # subset of entries, but a bundle is the WHOLE graph (every internal
     # entry included) and an import rewrites all of it.
 
+    @router.get("/corpus/export/sources")
+    def export_sources_plan(actor: User = Depends(auth.require_admin)):
+        """Per entry: would an export carry its source files, and if not, why
+        (#108). For the export dialog; the export itself decides again."""
+        return [{"entry_key": p.entry_key, "included": p.included, "reason": p.reason,
+                 "commit": p.commit} for p in transfer.plan_sources(_client(), prefix)]
+
     @router.get("/corpus/export")
     def export_corpus(format: str = Query("Parquet"),
                       entries: list[str] = Query(default=[]),
+                      include_sources: bool = Query(True),
+                      sources_of: list[str] = Query(default=[]),
                       actor: User = Depends(auth.require_admin)):
         """Dump the graph + corpus registry and stream it back as one
         `.tar.gz` -- the CLI bundle layout, so `tpk import` reads it unpacked.
-        `entries` (repeatable, #104) limits the bundle to those entry keys."""
+        `entries` (repeatable, #104) limits the bundle to those entry keys.
+        The source files of public entries are in it (#108) unless
+        `include_sources` is false; `sources_of` (repeatable) limits them to
+        the entries the caller expects. Naming one that cannot be carried is an
+        error, never a way to get it in."""
         if format not in transfer.FORMATS:
             raise HTTPException(422, "format must be Parquet|Native")
         client = _client()
@@ -471,12 +524,25 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
             unknown = sorted(set(selected) - set(transfer.list_entry_keys(client, prefix=prefix)))
             if unknown:
                 raise HTTPException(422, f"unknown corpus entries: {', '.join(unknown)}")
+        expected = set(sources_of) if include_sources and sources_of else None
+        if expected:
+            plans = {p.entry_key: p for p in transfer.plan_sources(client, prefix, selected)}
+            refused = [f"{k} ({plans[k].reason if k in plans else 'not in this export'})"
+                       for k in sorted(expected) if k not in plans or not plans[k].included]
+            if refused:
+                raise HTTPException(422, f"no source files can be exported for: {', '.join(refused)}")
         root = transfer_dir()
         root.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="tpk-export-", dir=root))
         try:
-            transfer.export_bundle(client, work / "bundle", prefix=prefix, fmt=format,
-                                   entries=selected)
+            try:
+                transfer.export_bundle(client, work / "bundle", prefix=prefix, fmt=format,
+                                       entries=selected, include_sources=include_sources,
+                                       only_sources=expected)
+            except transfer.ExportChanged as exc:
+                raise HTTPException(409, str(exc))
+            except sources.SourcesError as exc:
+                raise HTTPException(422, str(exc))
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
             scope = "-partial" if selected is not None else ""
             name = f"tpk-corpus-{stamp}{scope}{transfer.ARCHIVE_SUFFIX}"
@@ -541,6 +607,7 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
                 "streams": {k: v["rows"] for k, v in manifest["streams"].items()},
                 "entries": selected, "bundle_entries": manifest.get("entries"),
                 "partial": manifest.get("partial", False),
+                "bundle_sources": sorted(sources.section_entries(manifest)),
                 "format": manifest.get("format"), "created_at": manifest.get("created_at")}
 
     @router.get("/jobs")

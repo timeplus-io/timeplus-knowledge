@@ -16,6 +16,8 @@ export type BundleManifest = {
   partial?: boolean;
   entries?: string[];
   streams?: Record<string, { file: string; columns: string[]; rows: number }>;
+  // Source files of public entries (#108), per entry key.
+  sources?: { entries?: Record<string, { commit: string; files: number; bytes: number }> };
 };
 
 const BLOCK = 512;

@@ -99,6 +99,8 @@ export the matching env var — whichever suits your deployment. Secrets are
 | `TPK_CHECKOUT_DIR` | `[server].checkout_dir` | `~/.tpk/checkouts` | GitHub checkout cache |
 | `TPK_TRANSFER_DIR` | `[server].transfer_dir` | system temp dir | Scratch space for corpus export/import through the UI (#102) |
 | `TPK_IMPORT_MAX_MB` | `[server].import_max_mb` | `2048` | Upload cap for `POST /api/corpus/import` (`0` = unlimited) |
+| `TPK_SOURCES_MAX_MB` | `[server].sources_max_mb` | `1024` | Limit for the source files in one bundle, unpacked, on export and import (#108) |
+| `TPK_SOURCES_MAX_FILES` | `[server].sources_max_files` | `100000` | Limit for their number |
 | `TPK_TOOL_TIMEOUT` | `[server].tool_timeout` | `25` | Seconds one knowledge-graph call (chat agent, MCP, Explorer) may take before it ends with a clear error; keep it below your MCP client's own limit (`0` = no limit). Sign-in checks in front of a call have the same limit each, and end with 503 |
 | `TPK_TOOL_WAIT` | `[server].tool_wait` | `60` | Seconds a call may *also* wait while other calls use the shared database connection, before it ends with "busy, try again". An MCP client that gives up earlier than that does so on its own (`0` = waiting counts against `TPK_TOOL_TIMEOUT`) |
 | `TPK_SESSION_TTL` | `[server].session_ttl` | `86400` | Login session lifetime (seconds) |
@@ -554,9 +556,13 @@ serialization (the engine encodes/decodes; no extra dependency):
     tpk import corpus-dump/ -e docs@main                  # only this entry out of a bundle
     tpk import corpus-dump/ -e docs@main --replace        # ...purging its existing rows first
 
+    tpk export --out dump/ --no-sources                   # without the public entries' source files
+    tpk fetch-sources -e proton@v1.6.0                    # after an import: get an entry's files
+
 The bundle covers the expensive/portable streams — `kg_nodes`, `kg_edges`,
 `kg_repos`, `kg_ingest_log` — plus a `manifest.json` (format, per-stream
-columns + row counts, `created_at`). **Auth streams
+columns + row counts, `created_at`) and the source files of public entries
+(see [below](#source-files-in-a-bundle-108)). **Auth streams
 (`kg_users`/`kg_roles`/`kg_sessions`/`kg_api_tokens`/`kg_api_token_usage`) are
 deliberately excluded** — they are environment-specific and secret-bearing;
 seed the admin normally on the new deployment.
@@ -585,11 +591,42 @@ registry row, nodes and edges before loading (the append-only ingest log keeps
 its history). Unknown keys are rejected before anything is written, on both
 sides.
 
-#### After an import: no source files (#106)
+#### Source files in a bundle (#108)
 
-A bundle holds the graph, **not the source files**: names, kinds, paths, start
-lines, relations, communities, and for docs the extracted headings, concepts
-and short rationale phrases. On a deployment that only imported the corpus:
+An export also carries the source files of the **public** entries, so a
+deployment that only imports the corpus can quote them. `tpk export` lists per
+entry whether its files go in, and why not, before it writes; the **Export
+corpus** dialog shows the same.
+
+- **Only public entries, and there is no option for others.** This is decided on
+  the server from the registry, and checked again when the bundle is written: if
+  an entry stopped being public meanwhile, the export fails and leaves nothing
+  behind. A public entry is also left out when a private entry has the same
+  repository and ref or an overlapping folder.
+- **For every other entry the bundle holds no source text at all.** Comments and
+  docstrings, which the graph keeps as `rationale` nodes, are replaced by
+  "rationale at line N"; summaries and ingest error messages are left out. Names
+  of functions, classes and files, paths, lines and relations stay. The same goes
+  for an entry made public after its last ingest, until it is reindexed.
+- Text files only, up to 2 MB each, as committed at the commit of the graph:
+  local edits, untracked files, binary files (images) and links are left out.
+- A `tpk` from before this version refuses an archive with source files
+  (`archive contains files the manifest does not list:
+  ['sources-need-a-newer-tpk.tar']`). For one of those, export with
+  `--no-sources`, or untick the box in the dialog. Older bundles still import.
+
+An import treats the bundle as untrusted: every file is checked before the first
+one is written (no path outside the entry's folder, no links, no names that
+differ only in case, nothing git would read as configuration, and limits for
+size and number), and nothing in it is run. A bundle cannot name a folder on the
+server: a local-path entry gets its own folder in the checkout cache, unless this
+deployment already uses that path for that entry. And it cannot make an entry
+public that is private here; delete the entry first to change that.
+
+#### After an import: entries without source files (#106)
+
+For the other entries a bundle holds the graph, **not the source files**. Until
+they are there:
 
 - The agent answers from the graph: what exists, where, what calls or contains
   what, which documents cover a topic. It cannot quote code or docs, or give a
@@ -599,16 +636,21 @@ and short rationale phrases. On a deployment that only imported the corpus:
   of the entries has files. If only some do, it is offered, and for the others
   it answers `SOURCE_UNAVAILABLE` plus what the graph records about that file.
 
-To get full answers, put a checkout of the same ref where `tpk` looks for it;
-no re-import, re-ingest or restart is needed:
+To get the files, use **Fetch sources** on the entry in the Manage tab (needs
+`corpus:manage`), or on the host that has the server's checkout directory:
 
-    git clone --depth 1 -b <ref> https://github.com/<org>/<repo> \
-        "$TPK_CHECKOUT_DIR/<name>/<ref>"      # any "/" in <ref> becomes "_"
+    tpk fetch-sources -e proton@v1.6.0 -e docs@main
 
-(`TPK_CHECKOUT_DIR` defaults to `~/.tpk/checkouts`; it must be a persistent
-volume readable by the server.) Every role with `source:view` can then read
-those files, as on the instance that ran the ingest. An MCP client may need to
-reconnect to see the tool.
+It checks out the commit the graph was made from, also when the branch has moved
+on, with this deployment's own access: a private repository needs `GITHUB_TOKEN`,
+and without a token that can read it the message says so. The graph is not
+touched and no re-ingest or restart is needed.
+
+The files are in `$TPK_CHECKOUT_DIR/<name>/<ref>` (any `/` in `<ref>` becomes
+`_`). `TPK_CHECKOUT_DIR` defaults to `~/.tpk/checkouts`; it must be a persistent
+volume the server can write to. Every role with `source:view` that covers the
+entry can then read them, as on the instance that ran the ingest. An MCP client
+may need to reconnect to see the tool.
 
 Streams under `TPK_STREAM_PREFIX` are exported/imported when that env var is
 set, matching the rest of the CLI.
@@ -802,7 +844,7 @@ fails to start, which shows up in `claude mcp list` as
 
 Tools: `search_entities`, `get_entity`, `neighbors`, `path_between`,
 `list_communities`, `read_source` (listed only when the server has source files,
-see [After an import](#after-an-import-no-source-files-106)). All are marked
+see [After an import](#after-an-import-entries-without-source-files-106)). All are marked
 read-only (`readOnlyHint`). A call may take `TPK_TOOL_TIMEOUT`, plus at most
 `TPK_TOOL_WAIT` in the queue behind other calls; the error says which of the two
 ran out. While the database does not answer at all, calls fail at once, and

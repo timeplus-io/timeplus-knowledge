@@ -11,6 +11,7 @@ from tpk import db
 from tpk.config import RepoConfig, entry_key
 from tpk.fetch import fetch_github_repo
 from tpk.graphify_runner import parse_graph_json, run_graphify
+from tpk.sources import parse_commit
 from tpk.model import EDGE_COLUMNS, NODE_COLUMNS, Edge, Node, edge_rows, node_rows
 
 
@@ -210,6 +211,25 @@ def list_runs(client, prefix: str = "", limit: int = 50, entry: str | None = Non
         rec.pop("_sort")
         out.append(rec)
     return out
+
+
+def graph_runs(client, prefix: str = "") -> dict[str, dict]:
+    """Per entry key: the last SUCCESSFUL run, i.e. the one the graph is from
+    (a failed run leaves the graph alone). `commit` is None when the log does
+    not record one."""
+    out: dict[str, dict] = {}
+    for repo, sha, run_id, nodes, edges, t in client.query(
+        f"SELECT repo, arg_max(git_sha, _tp_time), arg_max(run_id, _tp_time),"
+        f" arg_max(nodes, _tp_time), arg_max(edges, _tp_time), max(_tp_time)"
+        f" FROM table({db.qualified('kg_ingest_log', prefix)}) WHERE status = 'ok' GROUP BY repo"
+    ).result_rows:
+        out[repo] = {"commit": parse_commit(sha), "git_sha": sha, "run_id": run_id,
+                     "nodes": nodes, "edges": edges, "at": t}
+    return out
+
+
+def graph_commits(client, prefix: str = "") -> dict[str, str]:
+    return {k: r["commit"] for k, r in graph_runs(client, prefix).items() if r["commit"]}
 
 
 def latest_status(client, prefix: str = "", now: datetime | None = None) -> dict[str, tuple]:

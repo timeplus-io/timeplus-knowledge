@@ -11,6 +11,7 @@ from pathlib import Path
 
 from tpk import db
 from tpk.limits import BUDGET, ToolTimeout, run_with_deadline  # noqa: F401 (re-exported)
+from tpk.sources import has_files
 
 # Per-request cap on which corpus entry keys are queryable. `None` means
 # unrestricted (admin chat, MCP server, CLI). Set/reset by the /chat
@@ -568,16 +569,6 @@ class KnowledgeGraph:
                 return matches[0] if len(matches) == 1 else None
         return repo if repo in static_paths else None
 
-    @staticmethod
-    def _has_files(root) -> bool:
-        """A checkout is there. Docker creates an EMPTY directory for a missing
-        bind-mount source and a failed fetch can leave only `.git`, so neither
-        counts."""
-        try:
-            return any(not p.name.startswith(".") for p in Path(root).iterdir())
-        except OSError:
-            return False
-
     def source_status(self) -> dict[str, bool]:
         """{entry key: are its source files on this server}, for the entries the
         caller may see."""
@@ -585,7 +576,7 @@ class KnowledgeGraph:
         keys, paths = self._corpus_state()
         if keys is None:
             paths = self.repo_paths
-        return {k: self._has_files(p) for k, p in paths.items() if scope is None or k in scope}
+        return {k: has_files(p) for k, p in paths.items() if scope is None or k in scope}
 
     def has_any_source(self) -> bool:
         return any(self.source_status().values())
@@ -673,7 +664,7 @@ class KnowledgeGraph:
         if not target.is_relative_to(Path(root).resolve()):
             raise ValueError(f"path {file_path!r} escapes repo checkout")
         if not target.is_file():
-            if not self._has_files(root):
+            if not has_files(root):
                 raise SourceUnavailable(key, self._known_about(key, file_path, line_start, line_end))
             try:
                 similar = self._paths_named(key, file_path)

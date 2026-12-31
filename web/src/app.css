@@ -698,6 +698,10 @@ h2 { font-size: 14px; font-weight: 600; margin-top: 24px; color: var(--gray-200)
 .tk-entry-picker-bar-spacer { flex: 1; }
 .tk-entry-picker-list { max-height: 220px; overflow-y: auto; padding: 4px 8px; }
 .tk-entry-picker-item { display: block; font-size: 13px; padding: 3px 0; }
+/* Which entries' source files a bundle carries (#108) */
+.tk-source-plan { max-height: 180px; overflow-y: auto; padding: 8px 10px; border: 1px solid var(--gray-700); border-radius: 4px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.tk-source-plan-group + .tk-source-plan-group { margin-top: 8px; }
+.tk-source-plan-title { font-weight: 600; }
 .tk-link-btn { background: none; border: none; padding: 0; color: var(--pink-400); cursor: pointer; font-size: 12px; }
 .tk-link-btn:disabled { background: none; opacity: .5; cursor: default; }
 .tk-manage-error { color: var(--red-500); font-size: 12px; }
@@ -738,6 +742,7 @@ h2 { font-size: 14px; font-weight: 600; margin-top: 24px; color: var(--gray-200)
 .tk-corpus-source { font: 12px/1.5 ui-monospace, Menlo, monospace; color: var(--gray-100); word-break: break-all; }
 .tk-corpus-row-disabled .tk-corpus-source { color: var(--gray-500); }
 .tk-corpus-mode-sub { font-size: 12px; color: var(--gray-500); }
+.tk-corpus-sources-warn { color: var(--gray-200); }
 .tk-corpus-ingest-sub { font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--gray-500); }
 .tk-corpus-status-ok { color: var(--gray-100); }
 .tk-corpus-status-running { color: var(--pink-400); font-weight: 600; }

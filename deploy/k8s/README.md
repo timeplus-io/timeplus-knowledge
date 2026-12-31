@@ -330,7 +330,10 @@ spec:
   The same bundle is one click away in the Manage tab for an admin (**Export
   corpus** downloads a `.tar.gz`, **Import corpus** uploads one); it is staged
   in the `transfer` emptyDir (`TPK_TRANSFER_DIR=/opt/tpk/transfer`, 4Gi
-  `sizeLimit` — raise it if a packed bundle is bigger).
+  `sizeLimit` — raise it if a packed bundle is bigger). It carries source files
+  of public entries only; for the others use **Fetch sources** in the Manage tab,
+  or `tpk fetch-sources -e <name@ref>` in the app pod, with the pod's
+  `GITHUB_TOKEN`.
 - **All-in-one disk guard (dev tuning).** The `timeplus/tpk` image bakes in the
   dev override `deploy/timeplusd-dev/small-segments.yaml`, which — besides
   disabling nativelog preallocation — raises proton's disk-usage write guard to

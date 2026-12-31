@@ -8,19 +8,32 @@ type Repo = {
   enabled: boolean; visibility: string; extraction: string; description: string;
   node_count: number; last_status: string | null; last_sha: string | null;
   last_time: string | null;
+  // Source files on the server (#108): "ok" = at the graph's commit, "other" =
+  // at another commit, "unverified" = there, but a commit is not known.
+  sources?: "missing" | "ok" | "other" | "unverified";
 };
+// What an export would carry for one entry (GET /api/corpus/export/sources).
+type SourcePlan = { entry_key: string; included: boolean; reason: string; commit: string };
 type Job = {
   id: string; entry_key: string; status: string; nodes: number; edges: number;
   error: string | null; submitted_at: string; finished_at: string | null;
   phase?: string | null;
   message?: string;
   updated_at?: string | null;
-  // "ingest" (one entry) or "import" (a whole bundle, #102); import jobs
-  // report per-stream row counts instead of an ingest-log row.
+  // "ingest" (one entry), "import" (a whole bundle, #102) or "fetch" (one
+  // entry's source files, #108); import jobs report per-stream row counts
+  // instead of an ingest-log row.
   kind?: string;
   streams?: Record<string, number>;
   // import jobs: the entry keys the load was limited to (null = whole bundle), #104
   entries?: string[] | null;
+  sources?: string[];        // import jobs: entries whose source files were loaded
+  kept_private?: string[];   // import jobs: public in the bundle, private here
+};
+
+const SOURCES_LABEL: Record<string, string> = {
+  missing: "no source files", ok: "source files ready",
+  other: "source files of another commit", unverified: "source files, commit not verified",
 };
 
 // One ingest run from the persistent log (#15): UI, CLI and kubectl runs alike.
@@ -96,6 +109,10 @@ function downloadName(resp: Response, fallback: string): string {
   return m ? m[1] : fallback;
 }
 
+function sizeLabel(bytes: number): string {
+  return bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+}
+
 // Checkbox list of entry keys with select-all / none, shared by the Export
 // and Import modals (#104).
 function EntryPicker({ keys, selected, onChange, disabled }: {
@@ -162,6 +179,12 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   const [exportOpen, setExportOpen] = useState(false);
   const [exportScope, setExportScope] = useState<"all" | "selected">("all");
   const [exportSel, setExportSel] = useState<Set<string>>(new Set());
+  // Which entries' source files the export would carry, asked from the server
+  // each time the dialog opens; null = not loaded (yet).
+  const [exportPlan, setExportPlan] = useState<SourcePlan[] | null>(null);
+  const [exportSources, setExportSources] = useState(true);
+  const [fetching, setFetching] = useState<Repo | null>(null);   // "Fetch sources" dialog
+  const [fetchBusy, setFetchBusy] = useState(false);
 
   function openAdd() { setForm({ ...EMPTY_FORM }); setError(""); setAddOpen(true); }
   function closeAdd() { setAddOpen(false); setError(""); }
@@ -170,7 +193,14 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
     setImportScope("all"); setImportSel(new Set()); setError(""); setImportOpen(true);
   }
   function closeImport() { if (importBusy) return; setImportOpen(false); setError(""); }
-  function openExport() { setExportScope("all"); setExportSel(new Set()); setError(""); setExportOpen(true); }
+  function openExport() {
+    setExportScope("all"); setExportSel(new Set()); setExportSources(true); setError(""); setExportOpen(true);
+    loadExportPlan();
+  }
+  async function loadExportPlan() {
+    setExportPlan(null);
+    try { setExportPlan(await api("/api/corpus/export/sources")); } catch (e) { setError(String(e)); }
+  }
   function closeExport() { if (exporting) return; setExportOpen(false); setError(""); }
 
   async function chooseImportFile(f: File | null) {
@@ -181,19 +211,42 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
     setImportManifest(m);
     setImportPeek(m && Array.isArray(m.entries) ? "ok" : "none");
   }
+  const planned = (exportPlan ?? []).filter((p) => exportScope === "all" || exportSel.has(p.entry_key));
+  const withSources = planned.filter((p) => p.included);
+  const withoutSources = planned.filter((p) => !p.included);
+
+  function closeFetch() { if (fetchBusy) return; setFetching(null); setError(""); }
+  async function fetchSources() {
+    if (!fetching) return;
+    setFetchBusy(true);
+    setError("");
+    try {
+      await api("/api/repos/fetch-sources", { name: fetching.name, ref: fetching.ref });
+      setFetching(null);
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setFetchBusy(false);
+    }
+  }
+
   const bundleEntries: string[] = importPeek === "ok" ? (importManifest?.entries ?? []) : [];
+  const bundleSources = Object.entries(importManifest?.sources?.entries ?? {})
+    .filter(([k]) => importScope === "all" || importSel.has(k));
 
   useEffect(() => {
-    if (!addOpen && !importOpen && !exportOpen) return;
+    if (!addOpen && !importOpen && !exportOpen && !fetching) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (addOpen) { setAddOpen(false); setError(""); }
       if (importOpen && !importBusy) { setImportOpen(false); setError(""); }
       if (exportOpen && !exporting) { setExportOpen(false); setError(""); }
+      if (fetching && !fetchBusy) { setFetching(null); setError(""); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [addOpen, importOpen, importBusy, exportOpen, exporting]);
+  }, [addOpen, importOpen, importBusy, exportOpen, exporting, fetching, fetchBusy]);
 
   // Export: the download needs the bearer token, so it goes through
   // apiFetch as a blob rather than a plain <a href>.
@@ -203,8 +256,16 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
     setExporting(true);
     setError("");
     try {
-      const qs = selected ? "?" + selected.map((k) => `entries=${encodeURIComponent(k)}`).join("&") : "";
-      const resp = await apiFetch("/api/corpus/export" + qs);
+      // `sources_of` = what this dialog announced: the server refuses, instead
+      // of leaving one out or adding one, if that is not true any more.
+      const params = new URLSearchParams();
+      for (const k of selected ?? []) params.append("entries", k);
+      if (exportSources && withSources.length > 0) {
+        for (const p of withSources) params.append("sources_of", p.entry_key);
+      } else {
+        params.append("include_sources", "false");
+      }
+      const resp = await apiFetch("/api/corpus/export?" + params);
       if (!resp.ok) throw new Error(`${resp.status}: ${await resp.text()}`);
       const url = URL.createObjectURL(await resp.blob());
       const a = document.createElement("a");
@@ -245,12 +306,14 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
     }
   }
 
+  const dialogOpen = useRef(false);
+  dialogOpen.current = addOpen || importOpen || exportOpen || !!fetching;
   async function refresh() {
     try {
       setRepos(await api("/api/repos"));
       setJobs(await api("/api/jobs"));
       setRuns((await api("/api/ingest-log?limit=50")).runs);
-      setError("");
+      if (!dialogOpen.current) setError("");   // the poll must not wipe a dialog's error
     } catch (e) {
       setError(String(e));
     }
@@ -279,10 +342,10 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   }
 
   const activeJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
-  // Finished import jobs have no ingest-log row (the bundle carries its own
-  // provenance), so they are shown from the job list until the server
+  // Finished import and fetch jobs have no ingest-log row (the bundle carries
+  // its own provenance, a fetch changes no graph), so they are shown from the job list until the server
   // restarts.
-  const importResults = jobs.filter((j) => j.kind === "import" && (j.status === "ok" || j.status === "failed"));
+  const importResults = jobs.filter((j) => (j.kind === "import" || j.kind === "fetch") && (j.status === "ok" || j.status === "failed"));
   // History comes from the persistent log. A run the JobManager is driving
   // right now is shown in the live block above (with phase + progress), so it
   // is dropped from the history list until it has an end row.
@@ -293,7 +356,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
     <div className="tk-manage">
       {/* Add-flow errors render inside the modal; keep this page-level banner
           for the table's toggle/reindex/delete errors only. */}
-      {!addOpen && !importOpen && !exportOpen && error && <div className="tk-manage-error">{error}</div>}
+      {!addOpen && !importOpen && !exportOpen && !fetching && error && <div className="tk-manage-error">{error}</div>}
 
       <div className="tk-manage-header">
         <div>
@@ -350,7 +413,14 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                     <div className="tk-corpus-entry-name">{r.entry_key}</div>
                     <div className="tk-corpus-entry-desc">{r.description}</div>
                   </td>
-                  <td className="tk-corpus-source">{r.github ? `${r.github}@${r.ref}` : r.path}</td>
+                  <td className="tk-corpus-source">
+                    {r.github ? `${r.github}@${r.ref}` : r.path}
+                    {r.sources && r.node_count > 0 && (
+                      <div className={"tk-corpus-mode-sub" + (r.sources === "ok" ? "" : " tk-corpus-sources-warn")}>
+                        {SOURCES_LABEL[r.sources]}
+                      </div>
+                    )}
+                  </td>
                   <td>
                     {r.extraction}
                     <div className="tk-corpus-mode-sub">{r.visibility}</div>
@@ -397,6 +467,17 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                       >
                         Reindex
                       </button>
+                      {r.github && r.node_count > 0 && r.sources !== "ok" && (
+                        <button
+                          type="button"
+                          className="tk-btn tk-btn-secondary"
+                          disabled={!!job}
+                          title="Get the source files at the commit of the graph, without a new ingest"
+                          onClick={() => { setError(""); setFetching(r); }}
+                        >
+                          Fetch sources
+                        </button>
+                      )}
                       {confirming === r.entry_key ? (
                         <span className="tk-corpus-confirm">
                           <label>
@@ -458,7 +539,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                           {isStalled(j.updated_at, now) ? (
                             <span className="tk-job-stalled">stalled?</span>
                           ) : (
-                            phaseLabel(j.phase)
+                            j.kind === "fetch" ? "fetching source files…" : phaseLabel(j.phase)
                           )}
                           {(j.nodes > 0 || j.edges > 0) && (
                             <span className="tk-job-counts"> · {j.nodes} nodes · {j.edges} edges</span>
@@ -481,10 +562,14 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
               {importResults.map((j) => (
                 <div className="tk-job-row" key={j.id} title={`job ${j.id}`}>
                   <div className="tk-job-name">{j.entry_key}{j.entries ? ` (${j.entries.length} ${j.entries.length === 1 ? "entry" : "entries"})` : ""}</div>
-                  {j.status === "ok" ? (
+                  {j.status === "ok" && j.kind === "fetch" ? (
+                    <div className="tk-job-result">ok · {j.message}</div>
+                  ) : j.status === "ok" ? (
                     <div className="tk-job-result">
                       ok · {Object.entries(j.streams ?? {}).map(([s, n]) => `${s} ${n}`).join(" · ")}
                       {j.entries ? ` · ${j.entries.join(", ")}` : ""}
+                      {j.sources?.length ? ` · source files: ${j.sources.join(", ")}` : ""}
+                      {j.kept_private?.length ? ` · still private here: ${j.kept_private.join(", ")}` : ""}
                     </div>
                   ) : (
                     <div className="tk-job-result tk-job-result-failed">failed · {j.error || "unknown error"}</div>
@@ -544,8 +629,50 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                 )}
                 <div className="tk-form-hint">
                   One <code>.tar.gz</code> with the graph, corpus entries and ingest history of the chosen scope.
-                  Source files, users and roles are not included. <code>tpk import</code> and <strong>Import corpus</strong> read it.
+                  Users and roles are not included. <code>tpk import</code> and <strong>Import corpus</strong> read it.
                 </div>
+              </div>
+
+              <div className="tk-form-field">
+                <label>Source files</label>
+                {exportPlan === null ? (
+                  <div className="tk-form-hint">{error ? "Could not check the source files." : "Checking the source files…"}</div>
+                ) : (
+                  <>
+                    <label>
+                      <input type="checkbox" checked={exportSources && withSources.length > 0}
+                             disabled={exporting || withSources.length === 0}
+                             onChange={(e) => setExportSources(e.target.checked)} />
+                      {" "}Include the source files of public entries
+                    </label>
+                    <div className="tk-source-plan" data-testid="export-sources">
+                      {withSources.length > 0 && (
+                        <div className="tk-source-plan-group">
+                          <div className="tk-source-plan-title">
+                            {exportSources ? "In the file, for anyone who gets it:" : "Left out:"}
+                          </div>
+                          {withSources.map((p) => (
+                            <div key={p.entry_key}><code>{p.entry_key}</code> · text files at {p.commit.slice(0, 12)}</div>
+                          ))}
+                        </div>
+                      )}
+                      {withoutSources.length > 0 && (
+                        <div className="tk-source-plan-group">
+                          <div className="tk-source-plan-title">Without source files:</div>
+                          {withoutSources.map((p) => (
+                            <div key={p.entry_key}><code>{p.entry_key}</code> · {p.reason}</div>
+                          ))}
+                        </div>
+                      )}
+                      {planned.length === 0 && <div>No entry selected.</div>}
+                    </div>
+                    <div className="tk-form-hint">
+                      Entries that are not public go in without source files and without comments or docstrings.
+                      {exportSources && withSources.length > 0 &&
+                        " A tpk from before this option refuses a file with source files; untick it for one of those."}
+                    </div>
+                  </>
+                )}
               </div>
 
               {error && <div className="tk-manage-error">{error}</div>}
@@ -553,7 +680,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
               <div className="tk-modal-footer">
                 <button type="button" className="tk-btn tk-btn-secondary" onClick={closeExport} disabled={exporting}>Cancel</button>
                 <button type="submit" className="tk-btn"
-                        disabled={exporting || (exportScope === "selected" && exportSel.size === 0)}>
+                        disabled={exporting || exportPlan === null || (exportScope === "selected" && exportSel.size === 0)}>
                   {exporting ? "Exporting…" : "Export"}
                 </button>
               </div>
@@ -578,9 +705,9 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                        onChange={(e) => chooseImportFile(e.target.files?.[0] ?? null)} />
                 <div className="tk-form-hint">
                   A <code>.tar.gz</code> from <strong>Export corpus</strong> or <code>tpk export</code>: graph, corpus
-                  entries and ingest history. Users and roles are not included, and neither are the source files:
-                  answers that quote code or docs need a checkout on this server too. Loading runs as a job in the
-                  panel below; without <em>replace</em> it upserts into the current graph.
+                  entries, ingest history and the source files of public entries. Users and roles are not included.
+                  For the other entries, use <strong>Fetch sources</strong> afterwards, so that answers can quote them.
+                  Loading runs as a job in the panel below; without <em>replace</em> it upserts into the current graph.
                 </div>
                 {importPeek === "reading" && <div className="tk-form-hint">Reading bundle…</div>}
                 {importPeek === "ok" && importManifest && (
@@ -589,6 +716,14 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                     {importManifest.created_at ? ` from ${new Date(importManifest.created_at).toLocaleString()}` : ""}:
                     {" "}{bundleEntries.length} {bundleEntries.length === 1 ? "entry" : "entries"}
                     {importManifest.streams?.kg_nodes ? `, ${importManifest.streams.kg_nodes.rows} nodes` : ""}.
+                  </div>
+                )}
+                {importPeek === "ok" && bundleSources.length > 0 && (
+                  <div className="tk-source-plan" data-testid="bundle-sources">
+                    <div className="tk-source-plan-title">Source files:</div>
+                    {bundleSources.map(([k, i]) => (
+                      <div key={k}><code>{k}</code> · {i.files} {i.files === 1 ? "file" : "files"}, {sizeLabel(i.bytes)}</div>
+                    ))}
                   </div>
                 )}
                 {importPeek === "none" && (
@@ -644,6 +779,37 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                         disabled={importBusy || !importFile || importPeek === "reading" || (importScope === "selected" && importSel.size === 0)}>
                   {importBusy ? "Uploading…" : importReplace ? "Replace & import" : "Import"}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {fetching && (
+        <div className="tk-modal-overlay" onClick={closeFetch}>
+          <div className="tk-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="tk-modal-header">
+              <div className="tk-modal-title">Fetch sources</div>
+              <div className="tk-modal-spacer" />
+              <button type="button" className="tk-modal-close" onClick={closeFetch} aria-label="Close" disabled={fetchBusy}>✕</button>
+            </div>
+            <form className="tk-modal-body" onSubmit={(e) => { e.preventDefault(); fetchSources(); }}>
+              <div>
+                Get the source files of <code>{fetching.entry_key}</code> from GitHub (<code>{fetching.github}</code>) at
+                the commit of its graph, with the GitHub access of this server. The graph stays as it is.
+              </div>
+              <div className="tk-form-hint">
+                {fetching.visibility === "public"
+                  ? "This entry is public: everyone who can ask about it can then get its files quoted, also anonymous users if anonymous access is on."
+                  : "Users whose role covers this entry can then get its files quoted in answers."}
+              </div>
+              {fetching.sources === "other" && (
+                <div className="tk-form-hint">Replaces the files on this server, which are of another commit.</div>
+              )}
+              {error && <div className="tk-manage-error">{error}</div>}
+              <div className="tk-modal-footer">
+                <button type="button" className="tk-btn tk-btn-secondary" onClick={closeFetch} disabled={fetchBusy}>Cancel</button>
+                <button type="submit" className="tk-btn" disabled={fetchBusy}>{fetchBusy ? "Starting…" : "Fetch sources"}</button>
               </div>
             </form>
           </div>
