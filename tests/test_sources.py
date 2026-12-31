@@ -645,7 +645,11 @@ def test_private_repository_without_a_good_token(private, monkeypatch, token, wh
 def test_the_token_is_not_handed_to_the_credential_store_of_the_host(private, monkeypatch, tmp_path):
     _, sha = private
     seen = tmp_path / "seen"
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", f"!f() {{ echo $1 >> '{seen}'; cat >> '{seen}'; }}; f")
+    # In addition to the empty first one of `_dirs`: also when this test fails,
+    # the store of this machine must not get the token.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "credential.helper")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", f"!f() {{ echo $1 >> '{seen}'; cat >> '{seen}'; }}; f")
     monkeypatch.setenv("GITHUB_TOKEN", "local-test-token")
     sources.fetch_sources(_entry("code", visibility="internal"), sha)
     assert not seen.exists()
