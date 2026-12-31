@@ -209,8 +209,8 @@ def import_bundle(
     src: Path = typer.Argument(..., help="Bundle directory to load"),
     replace: bool = typer.Option(
         False, "--replace",
-        help="Reset target streams before loading (else upsert). With --entry: purge just "
-             "those entries' existing rows first.",
+        help="Leave exactly the bundle's rows here: entries it does not have go away (else upsert). "
+             "With --entry: only those entries' old rows go.",
     ),
     entry: list[str] = typer.Option(
         None, "--entry", "-e",
@@ -223,8 +223,19 @@ def import_bundle(
     client = db.get_client(Settings.from_env())
     prefix = setting("TPK_STREAM_PREFIX", "db", "stream_prefix", "")
     entries = list(entry) if entry else None
-    if entries:
+    try:
         listed = transfer.load_manifest(src).get("entries")
+    except transfer.BadBundle as exc:
+        typer.echo(f"import failed: {exc}", err=True)
+        raise typer.Exit(1)
+    if replace and not entries:
+        db.ensure_schema(client, prefix)
+        only_here = sorted(set(transfer.list_entry_keys(client, prefix=prefix)) - set(listed or []))
+        if only_here and listed is None:
+            typer.echo(f"will be gone unless the bundle has them: {', '.join(only_here)}")
+        elif only_here:
+            typer.echo(f"only here and will be gone: {', '.join(only_here)}")
+    if entries:
         if listed is not None:
             unknown = sorted(set(entries) - set(listed))
             if unknown:
@@ -240,6 +251,8 @@ def import_bundle(
                    + (" (filtered)" if entries else ""))
     if entries:
         typer.echo(f"entries loaded: {', '.join(entries)}")
+    if manifest["left_out"]:
+        typer.echo(transfer.left_out_text(manifest["left_out"]))
     typer.echo("import complete")
     if manifest["kept_private"]:
         typer.echo(f"still private here, although public in the bundle: {', '.join(manifest['kept_private'])}")

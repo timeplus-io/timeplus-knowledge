@@ -213,10 +213,9 @@ def test_an_import_that_stops_halfway_is_not_ok(r, kw):
     def broken(*a, **k):
         real(*a, **k)
         raise RuntimeError("connection lost")
-    name = "_copy_entries" if "entries" in kw else "_load_streams"
-    real = getattr(transfer, name)
+    real = transfer._switch
     with r.mp.context() as mp:
-        mp.setattr(transfer, name, broken)
+        mp.setattr(transfer, "_switch", broken)
         with pytest.raises(RuntimeError, match="connection lost"):
             r.imported(out, **kw)
     assert KEY in ingest.unfinished(r.client, r.new_prefix)

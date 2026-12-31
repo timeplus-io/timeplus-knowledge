@@ -68,7 +68,7 @@ def test_jobmanager_import_job_loads_bundle_and_cleans_up(monkeypatch, tmp_path)
         seen["in_dir"], seen["replace"], seen["prefix"] = in_dir, replace, prefix
         seen["entries"] = entries
         return {"format": "Parquet", "streams": {"kg_nodes": {"rows": 7}, "kg_edges": {"rows": 4}},
-                "loaded_sources": ["docs@v1"], "kept_private": []}
+                "loaded_sources": ["docs@v1"], "kept_private": [], "left_out": {"x@v1": 2}}
 
     monkeypatch.setattr(api_mod.transfer, "import_bundle", fake_import)
     bundle = tmp_path / "bundle"
@@ -82,6 +82,7 @@ def test_jobmanager_import_job_loads_bundle_and_cleans_up(monkeypatch, tmp_path)
     assert rec["kind"] == "import" and rec["entry_key"] == IMPORT_ENTRY_KEY
     assert rec["streams"] == {"kg_nodes": 7, "kg_edges": 4}
     assert (rec["nodes"], rec["edges"]) == (7, 4)
+    assert rec["left_out"] == {"x@v1": 2}
     assert rec["finished_at"] is not None
     assert seen == {"in_dir": bundle, "replace": True, "prefix": "p_", "entries": None}
     assert rec["entries"] is None
@@ -101,7 +102,7 @@ def test_jobmanager_import_job_passes_selected_entries(monkeypatch, tmp_path):
     def fake_import(client, in_dir, prefix="", replace=False, entries=None):
         seen["replace"], seen["entries"] = replace, entries
         return {"format": "Parquet", "streams": {"kg_nodes": {"rows": 2}},
-                "loaded_sources": [], "kept_private": []}
+                "loaded_sources": [], "kept_private": [], "left_out": {}}
 
     monkeypatch.setattr(api_mod.transfer, "import_bundle", fake_import)
     bundle = tmp_path / "bundle"

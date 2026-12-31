@@ -13,8 +13,12 @@ either way, so `tpk import` reads an unpacked archive unchanged.
 Both directions take an optional entry filter (#104): a list of entry keys
 (`name@ref`, or bare `name` for local-path entries). Every graph stream
 carries the key (`repo` on nodes/edges/ingest_log, `name`+`ref` on
-kg_repos), so a partial export is a WHERE on each stream's dump and a partial
-import stages the bundle in throwaway streams and copies the matching rows.
+kg_repos), so an export is a WHERE on each stream's dump. An import stages the
+bundle in throwaway streams, checks it there, and copies the matching rows.
+
+One rule for both, also for a whole corpus: only rows of entries that the
+registry (`kg_repos`) lists. A graph can outlive its entry ("Delete" keeps it
+unless told otherwise), and the ingest log always does.
 
 A bundle also carries the source files of the PUBLIC entries it holds (#108,
 `tpk.sources`), as one more file. For every other entry it never holds source
@@ -30,8 +34,10 @@ import uuid
 import zlib
 from contextlib import ExitStack
 from dataclasses import replace as replace_fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from timeplus_connect.driver.exceptions import DatabaseError, OperationalError
 
 from tpk import corpus, db, ingest, sources
 from tpk.config import RepoConfig, config_path, entry_key, load_repos, managed_repo_path
@@ -152,7 +158,8 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
     """Stream each graph/corpus stream to `<out_dir>/<stream>.<ext>` in the
     engine's `fmt` serialization and write a manifest. Returns the manifest.
 
-    `entries` (#104): keep only rows of these entry keys. The manifest always
+    Holds rows of registered entries only. `entries` (#104): only of these. The
+    manifest always
     records which entries the bundle holds (`entries`, from the registry
     rows it carries) and whether it was filtered (`partial`).
 
@@ -172,6 +179,7 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
         entries = sorted(set(entries))
     registry = corpus.list_entries(client, prefix=prefix)
     asked = {entry_key(e) for e in registry if entries is None or entry_key(e) in entries}
+    keep = sorted(asked)
     commits = ingest.graph_commits(client, prefix)
     if half := asked & ingest.unfinished(client, prefix):
         raise ExportChanged(
@@ -192,10 +200,13 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
     for stream in streams:
         cols = _stream_columns(client, stream, prefix=prefix)
         fname = f"{stream}.{ext}"
+        # Counted before the dump: the log can get rows in between, and an
+        # import refuses a file that holds fewer than announced.
+        rows = _row_count(client, stream, prefix=prefix, entries=keep)
         # raw_stream returns the engine's serialized bytes as a file-like
         # object; copy it out in chunks so a 300k-row stream never lands
         # wholly in memory.
-        where, params = _entry_filter(stream, entries)
+        where, params = _entry_filter(stream, keep)
         src = client.raw_stream(
             f"SELECT {', '.join(_select_expr(stream, c) for c in cols)}"
             f" FROM table({db.qualified(stream, prefix)}){where}",
@@ -205,11 +216,11 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
         manifest["streams"][stream] = {
             "file": fname,
             "columns": cols,
-            "rows": _row_count(client, stream, prefix=prefix, entries=entries),
+            "rows": rows,
         }
     if "kg_repos" in streams:
         keys = list_entry_keys(client, prefix=prefix)
-        manifest["entries"] = [k for k in keys if entries is None or k in entries]
+        manifest["entries"] = [k for k in keys if k in asked]
     carried: set[str] = set()
     try:
         if include_sources and {"kg_repos", "kg_nodes"} <= set(streams):
@@ -245,7 +256,10 @@ def export_bundle(client, out_dir, streams=None, prefix: str = "",
 
 
 def load_manifest(in_dir) -> dict:
-    return json.loads((Path(in_dir) / MANIFEST_NAME).read_text())
+    try:
+        return json.loads((Path(in_dir) / MANIFEST_NAME).read_text())
+    except (OSError, ValueError) as exc:
+        raise BadBundle(f"no readable {MANIFEST_NAME} in {in_dir}: {exc}") from exc
 
 
 def check_manifest(manifest) -> list[str]:
@@ -287,34 +301,42 @@ def check_manifest(manifest) -> list[str]:
     return files
 
 
-def purge_entries(client, entries, prefix: str = "") -> None:
-    """Delete the registry row, nodes and edges of each entry key (what the
-    Manage tab's delete-with-purge does, for a list of keys). The append-only
-    ingest log keeps its history rows: there is no DELETE on it."""
-    keys = list(entries)
-    if not keys:
-        return
-    params = {"entries": keys}
-    db.delete(client, db.qualified("kg_repos", prefix),
-              f"has(%(entries)s, {_key_expr('kg_repos')})", params, ("name", "ref"))
-    db.delete(client, db.qualified("kg_nodes", prefix), "has(%(entries)s, repo)", params, ("id",))
-    db.delete(client, db.qualified("kg_edges", prefix), "has(%(entries)s, repo)", params,
-              ("src", "dst", "rel"))
-
-
-def _wait_rows(client, stream: str, prefix: str, want: int, timeout: float = 60.0) -> None:
-    """Block until `table(stream)` shows at least `want` rows. Keyed streams
-    have a sub-second write->read lag and the append-only log a ~2s one; a
-    staged load must be fully visible before it is copied out."""
+def _wait_rows(client, stream: str, prefix: str, want: int, timeout: float = 60.0) -> int:
+    """Wait until `table(stream)` shows at least `want` rows; the number it
+    shows. Keyed streams have a sub-second write->read lag and the append-only
+    log a ~2s one; a staged load must be fully visible before it is checked."""
     deadline = time.monotonic() + timeout
-    while True:
-        have = _row_count(client, stream, prefix=prefix)
-        if have >= want:
-            return
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"{stream}: staged {have} of {want} bundle rows became visible within {timeout:.0f}s")
+    while (have := _row_count(client, stream, prefix=prefix)) < want and time.monotonic() < deadline:
         time.sleep(0.2)
+    return have
+
+
+def _stage(client, src: Path, manifest: dict, stage: str) -> None:
+    """Load every file of the bundle into the streams under `stage` and see that
+    all of it arrived. Raises BadBundle for a file that is damaged."""
+    fmt = manifest.get("format", "Parquet")
+    for stream, info in manifest["streams"].items():
+        name, want = info["file"], info["rows"]
+        damaged = f"{name} is damaged or was not written completely"
+        try:
+            with open(src / name, "rb") as fh:
+                done = client.raw_insert(table=db.qualified(stream, stage),
+                                         column_names=info["columns"], insert_block=fh, fmt=fmt)
+        except OperationalError:
+            raise                   # no answer from the engine: says nothing about the file
+        except DatabaseError as exc:
+            why = next((ln.strip() for ln in str(exc).splitlines() if "DB::" in ln), "")[:300]
+            raise BadBundle(f"{name} could not be loaded, probably because it is damaged. "
+                            f"Nothing here was changed. {why}".rstrip()) from exc
+        # What the engine read counts, not only what the manifest announces:
+        # the checks that follow must see every row.
+        read = int((getattr(done, "summary", None) or {}).get("read_rows") or 0)
+        have = read
+        if not (0 < read < want or want > 0 == (src / name).stat().st_size):
+            have = _wait_rows(client, stream, stage, max(read, want))
+        if have < max(read, want):
+            raise BadBundle(f"{damaged}: {MANIFEST_NAME} says {want} rows, and {have} can be loaded. "
+                            "Nothing here was changed")
 
 
 def _read_registry(client, prefix: str, entries=None) -> list[RepoConfig]:
@@ -368,20 +390,20 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
     harmless for `tpk status` (which takes arg_max per repo) but not deduped.
     Use `replace` to reset every target stream to exactly the bundle's rows.
 
-    `entries` (#104): load only rows of these entry keys. The bundle files
-    are then loaded into staging streams under a throwaway prefix and the
-    matching rows copied into the targets engine-side, so no Python-side
-    Parquet decoding is needed. With `entries`, `replace` means "replace
-    THOSE entries": their existing registry row, nodes and edges are purged
-    first; the other entries, and all streams, are left alone.
+    `entries` (#104): load only rows of these entry keys. With it, `replace`
+    means "replace THOSE entries" (as far as the bundle has them): their old
+    nodes and edges go; the other entries are left alone.
 
-    The bundle is untrusted. Its registry and ingest log are always staged and
-    checked first, and its source files are checked in full and unpacked into
-    new folders, before anything in the target changes. From there on the
-    entries count as half-written (`ingest.mark_writing`) until all is loaded.
-    Also rejects a bundle
-    whose columns aren't all present in the target stream (schema drift between
-    the exporting and importing versions)."""
+    Only entries of the bundle's registry are loaded. `left_out` in the result
+    is {entry key: rows} of a whole load for the others.
+
+    The bundle is untrusted. All of it is loaded into staging streams under a
+    throwaway prefix and checked there, and its source files are checked in full
+    and unpacked into new folders, before anything in the target changes. From
+    there on the entries count as half-written (`ingest.mark_writing`) until all
+    is loaded, and old rows go only when the new ones are in (`_switch`). Also
+    rejects a bundle whose columns aren't all present in the target stream
+    (schema drift between the exporting and importing versions)."""
     src = Path(in_dir)
     manifest = load_manifest(src)
     for name in check_manifest(manifest):
@@ -392,8 +414,9 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
     section = sources.section_entries(manifest)
     if section:
         sources.check_sources(src / sources.SOURCES_FILE, section)
-    fmt = manifest.get("format", "Parquet")
     streams = manifest["streams"]
+    if "kg_repos" not in streams:
+        raise BadBundle("the bundle has no registry (kg_repos), so it does not say which entries it holds")
     db.ensure_schema(client, prefix)
 
     # Validate every bundled stream against the target BEFORE writing anything,
@@ -413,14 +436,7 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
     locks = ExitStack()
     db.ensure_graph_streams(client, stage)
     try:
-        for stream, info in streams.items():
-            if selected is None and stream not in _CHECKED_STREAMS:
-                continue
-            with open(src / info["file"], "rb") as fh:
-                client.raw_insert(table=db.qualified(stream, stage),
-                                  column_names=info["columns"], insert_block=fh, fmt=fmt)
-            _wait_rows(client, stream, stage, info["rows"])
-
+        _stage(client, src, manifest, stage)
         registry = _checked_entries(_read_registry(client, stage, selected),
                                     _known_paths(client, prefix))
         # A bundle must not open up an entry that is private HERE: its checkout,
@@ -441,6 +457,14 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
         loaded_keys = {entry_key(c) for c in registry}
         here = corpus.list_entries(client, prefix=prefix)
         others = [] if everything else [e for e in here if entry_key(e) not in loaded_keys]
+        # People were told that these stay (the dialog and the command go by the manifest).
+        gone = {entry_key(e) for e in here} & set(manifest.get("entries") or ()) - loaded_keys
+        if everything and gone:
+            raise BadBundle(f"the manifest lists {', '.join(sorted(gone))}, but the registry of the bundle "
+                            "does not. Nothing here was changed. Export the bundle again")
+        left_out = {} if selected is not None else _unlisted(client, stage, streams, loaded_keys)
+        _check_foreign_rows(client, stage, prefix, streams, loaded_keys, left_out,
+                            {entry_key(e) for e in others})
         # `read_source` and the next ingest or fetch use the folder, whether or
         # not this bundle brings files for it.
         own = [c for c in registry if c.github or c.path == managed_repo_path(c)]
@@ -456,22 +480,24 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
 
         changing = set()
         if streams.keys() & {"kg_nodes", "kg_edges"}:
-            changing = loaded_keys | set(selected or ())
+            changing = set(loaded_keys)
             if everything:
                 changing |= {entry_key(e) for e in here}
+        # Entries that had no folder here, or one that another entry used too.
+        shared = sources.shared_folders(here)
+        had_folder = {entry_key(e) for e in here if sources.is_managed(e)}
+        moving_in = [c for c in own if entry_key(c) not in had_folder or entry_key(c) in shared]
         ingest.mark_writing(client, prefix, changing, run_id)
-        if selected is None:
-            _load_streams(client, src, manifest, prefix, replace)
-            loaded = {stream: info["rows"] for stream, info in streams.items()}
-        else:
-            loaded = _copy_entries(client, manifest, stage, prefix, replace, selected)
-        if "kg_repos" in streams:
-            for cfg in registry:
-                if entry_key(cfg) in kept_private:
-                    cfg = replace_fields(cfg, visibility="internal")
-                corpus.upsert_entry(client, cfg, prefix=prefix)
-            if selected is not None:
-                loaded["kg_repos"] = len(registry)
+        # Before the rows: an entry that is private in the bundle must be so
+        # here when they can be read.
+        for cfg in registry:
+            if entry_key(cfg) in kept_private:
+                cfg = replace_fields(cfg, visibility="internal")
+            corpus.upsert_entry(client, cfg, prefix=prefix)
+        loaded = _switch(client, manifest, stage, prefix, sorted(loaded_keys), replace, everything)
+        for cfg in moving_in:
+            if entry_key(cfg) not in staged_files:
+                sources.drop_unknown_files(cfg, bundle_commits.get(entry_key(cfg)), entry_key(cfg) in shared)
         _record_loaded_runs(client, prefix, registry, bundle_runs, here_before)
         ingest.mark_ok(client, prefix, {k: bundle_commits.get(k) for k in changing & loaded_keys}, run_id)
         ingest.forget_state(client, prefix, changing - loaded_keys)
@@ -483,10 +509,10 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
         db.drop_graph_streams(client, stage)
     # Report what was actually copied, not the bundle's totals: a job or CLI
     # run that loaded one entry of a ten-entry bundle should say so.
-    out = dict(manifest, loaded_sources=done, kept_private=kept_private)
+    out = dict(manifest, loaded_sources=done, kept_private=kept_private, left_out=left_out)
     if selected is not None:
         out["loaded_entries"] = selected
-        out["streams"] = {stream: dict(info, rows=loaded[stream]) for stream, info in streams.items()}
+    out["streams"] = {stream: dict(info, rows=loaded[stream]) for stream, info in streams.items()}
     return out
 
 
@@ -509,8 +535,60 @@ def _install_sources(registry, commits: dict, staged_files: dict[str, Path]) -> 
     return done
 
 
-# Staged and checked on every import, also a whole one.
-_CHECKED_STREAMS = ("kg_repos", "kg_ingest_log")
+# Primary keys of the two streams that hold the graph.
+_GRAPH_KEYS = {"kg_nodes": ("id",), "kg_edges": ("src", "dst", "rel")}
+
+
+def _staged(stream: str, stage: str) -> str:
+    """The staged rows. Keyed streams read through latest() (hides proton
+    tombstones); the append-only log reads table() so `_tp_time` comes through
+    with the row."""
+    name = db.qualified(stream, stage)
+    return f"table({name})" if stream in TIME_ORDERED_STREAMS else db.latest(name)
+
+
+def _unlisted(client, stage: str, streams, listed: set[str]) -> dict[str, int]:
+    """{entry key: number of staged rows} of entries the bundle's registry does
+    not list. They are never loaded."""
+    out: dict[str, int] = {}
+    for stream in streams:
+        if stream == "kg_repos":
+            continue
+        for key, n in client.query(f"SELECT repo, count() FROM {_staged(stream, stage)} GROUP BY repo").result_rows:
+            if key not in listed:
+                out[key] = out.get(key, 0) + int(n)
+    return dict(sorted(out.items()))
+
+
+def left_out_text(left_out: dict[str, int]) -> str:
+    return ("left out: " + ", ".join(f"{n} {'row' if n == 1 else 'rows'} of {key or '(no entry)'}"
+                                     for key, n in left_out.items())
+            + " (not in the registry of the bundle)")
+
+
+def _check_foreign_rows(client, stage: str, prefix: str, streams, loaded: set[str], left_out: dict[str, int],
+                        others: set[str]) -> None:
+    """Raises BadBundle when the bundle brings a graph for one of `others`, the
+    entries here that this import is not about, or would write over a row of one."""
+    if not others:
+        return
+    way_out = "Nothing here was changed. Pick the entries to import, or export the bundle again"
+    graph = [s for s in _GRAPH_KEYS if s in streams]
+    found = {r[0] for s in graph if left_out for r in client.query(
+        f"SELECT DISTINCT repo FROM {_staged(s, stage)}").result_rows} & left_out.keys() & others
+    if found:
+        raise BadBundle(f"the bundle holds graph rows of {', '.join(sorted(found))}, which its registry does not "
+                        f"list and which {'is an entry' if len(found) == 1 else 'are entries'} here. {way_out}")
+    for stream in graph:
+        pk = ", ".join(_GRAPH_KEYS[stream])
+        where, params = _entry_filter(stream, loaded)
+        taken = {r[0] for r in client.query(
+            f"SELECT DISTINCT repo FROM {db.latest(db.qualified(stream, prefix))}"
+            f" WHERE ({pk}) IN (SELECT {pk} FROM {_staged(stream, stage)}{where})", parameters=params).result_rows}
+        if taken & others:
+            raise BadBundle(f"{stream} of the bundle has rows with the keys of rows of "
+                            f"{', '.join(sorted(taken & others))} here, and would write over them. "
+                            "Nothing here was changed")
 
 
 def _check_source_entries(section: dict, registry: list[RepoConfig], commits: dict,
@@ -550,52 +628,84 @@ def _record_loaded_runs(client, prefix: str, registry, bundle_runs: dict, before
                           column_names=["repo", "run_id", "nodes", "edges", "git_sha", "status"])
 
 
-def _load_streams(client, src: Path, manifest: dict, prefix: str, replace: bool) -> None:
-    """Whole load: straight from the bundle's files. `kg_repos` is only reset
-    here; its rows go in one by one, checked."""
-    fmt = manifest.get("format", "Parquet")
-    for stream, info in manifest["streams"].items():
-        if replace:
-            # `replace` clears stale rows not present in the bundle. Drop +
-            # recreate (synchronous DDL) rather than TRUNCATE, whose async
-            # apply on a mutable stream can race -- and wipe -- the load that
-            # follows. Done per stream, immediately before its load, so a
-            # mid-run failure only affects the stream in flight rather than
-            # leaving every earlier-dropped stream empty.
-            client.command(f"DROP STREAM IF EXISTS {db.qualified(stream, prefix)}")
-            db.ensure_schema(client, prefix)
-        if stream == "kg_repos":
-            continue
-        with open(src / info["file"], "rb") as fh:
-            client.raw_insert(table=db.qualified(stream, prefix),
-                              column_names=info["columns"],
-                              insert_block=fh, fmt=fmt)
+def _switch(client, manifest: dict, stage: str, prefix: str, keys: list[str], replace: bool,
+            everything: bool) -> dict[str, int]:
+    """Copy the staged rows of the entries `keys` into the targets, engine-side.
+    Returns the number of rows per stream.
 
+    With `replace`, old rows go only after the new ones are in: those of `keys`
+    that the bundle does not have, or (`everything`) of all entries. So at no
+    point is a graph missing; if the engine fails in between, new and old rows
+    are there together, the entries stay "writing" and the same import
+    completes them. New rows can be read, and a DELETE is carried out (and reads
+    the staged rows), a moment after the engine has answered: each step waits for
+    the one before it. The ingest log has no DELETE: a whole replace has to make it
+    anew. It comes last, when the graph is complete."""
+    streams = manifest["streams"]
+    loaded = {"kg_repos": len(keys)}
 
-def _copy_entries(client, manifest: dict, stage: str, prefix: str, replace: bool,
-                  entries: list[str]) -> dict[str, int]:
-    """Partial load (#104): copy the selected entries' rows from the staged
-    streams into the targets, which are not touched before all staging has
-    succeeded. Returns the number of rows copied per stream."""
-    loaded: dict[str, int] = {}
-    if replace:
-        purge_entries(client, entries, prefix=prefix)
-    for stream, info in manifest["streams"].items():
-        if stream == "kg_repos":
-            continue
-        cols = ", ".join(info["columns"])
-        # Keyed staging streams read through latest() (hides proton
-        # tombstones); the append-only log reads table() so `_tp_time`
-        # comes through with the row.
-        source = (f"table({db.qualified(stream, stage)})" if stream in TIME_ORDERED_STREAMS
-                  else db.latest(db.qualified(stream, stage)))
-        where, params = _entry_filter(stream, entries)
+    def copy(stream: str, column=lambda c: c) -> None:
+        cols = streams[stream]["columns"]
+        where, params = _entry_filter(stream, keys)
         client.command(
-            f"INSERT INTO {db.qualified(stream, prefix)} ({cols}) "
-            f"SELECT {cols} FROM {source}{where}", parameters=params)
+            f"INSERT INTO {db.qualified(stream, prefix)} ({', '.join(cols)}) "
+            f"SELECT {', '.join(column(c) for c in cols)} FROM {_staged(stream, stage)}{where}", parameters=params)
         loaded[stream] = int(client.query(
-            f"SELECT count() FROM {source}{where}", parameters=params).result_rows[0][0])
+            f"SELECT count() FROM {_staged(stream, stage)}{where}", parameters=params).result_rows[0][0])
+
+    def delete(stream: str, old: str, params: dict, pk: tuple[str, ...]) -> None:
+        target = db.qualified(stream, prefix)
+        db.delete(client, target, old, params, pk)
+        _wait_none(client, f"{db.latest(target)} WHERE {old}", params, f"deleted the old rows of {stream}")
+
+    graph = [s for s in _GRAPH_KEYS if s in streams]
+    for stream in graph:
+        copy(stream)
+    for stream in graph:
+        pk = ", ".join(_GRAPH_KEYS[stream])
+        where, params = _entry_filter(stream, keys)
+        _wait_none(client, f"{_staged(stream, stage)}{where} AND ({pk}) NOT IN "
+                           f"(SELECT {pk} FROM {db.latest(db.qualified(stream, prefix))})",
+                   params, f"stored the new rows of {stream}")
+    if replace:
+        for stream in graph:
+            pk = _GRAPH_KEYS[stream]
+            where, params = _entry_filter(stream, keys)
+            old = f"({', '.join(pk)}) NOT IN (SELECT {', '.join(pk)} FROM {_staged(stream, stage)}{where})"
+            if not everything:
+                old = f"{where.removeprefix(' WHERE ')} AND {old}"
+            delete(stream, old, params, pk)
+    if everything:
+        where, params = _entry_filter("kg_repos", keys)
+        delete("kg_repos", f"NOT ({where.removeprefix(' WHERE ')})", params, ("name", "ref"))
+    if "kg_ingest_log" in streams:
+        loaded["kg_ingest_log"] = 0
+        if graph:           # else its runs are not those of the graph that is here
+            if everything:
+                client.command(f"DROP STREAM IF EXISTS {db.qualified('kg_ingest_log', prefix)}")
+                db.ensure_graph_streams(client, prefix)
+            copy("kg_ingest_log", _not_in_the_future(client, stage))
     return loaded
+
+
+def _wait_none(client, rows: str, params: dict, what: str, timeout: float = 300.0) -> None:
+    """Wait until `rows` (what follows FROM) selects nothing any more."""
+    deadline = time.monotonic() + timeout
+    while client.query(f"SELECT count() FROM {rows}", parameters=params).result_rows[0][0]:
+        if time.monotonic() > deadline:
+            raise SourcesError(f"the engine has not {what} in {timeout:.0f} seconds. The entries are not "
+                               "complete; run the same import again")
+        time.sleep(0.2)
+
+
+def _not_in_the_future(client, stage: str):
+    """The log's order is that of `_tp_time`. Rows from a server whose clock is
+    ahead would stay the newest here, whatever runs later: move them all back by
+    the same time, so that the last one is from now."""
+    newest, now = client.query(
+        f"SELECT max(_tp_time), now64(3, 'UTC') FROM {_staged('kg_ingest_log', stage)}").result_rows[0]
+    ahead = max(-((now - newest) // timedelta(milliseconds=1)), 0)
+    return lambda c: f"_tp_time - INTERVAL {ahead} MILLISECOND" if ahead and c == "_tp_time" else c
 
 
 # -- single-file transport (#102) -------------------------------------------

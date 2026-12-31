@@ -10,8 +10,10 @@ type Repo = {
   last_time: string | null;
   // Source files on the server (#108): "ok" = at the graph's commit, "other" =
   // at another commit, "unverified" = there, but a commit is not known,
-  // "unfinished" = the graph is being written or a run stopped halfway.
-  sources?: "missing" | "ok" | "other" | "unverified" | "unfinished";
+  // "unfinished" = the graph is being written or a run stopped halfway,
+  // "shared" = another entry has the same folder, so no files are read.
+  sources?: "missing" | "ok" | "other" | "unverified" | "unfinished" | "shared";
+  shares_folder_with?: string | null;
 };
 // What an export would carry for one entry (GET /api/corpus/export/sources).
 type SourcePlan = { entry_key: string; included: boolean; reason: string; commit: string; note: string };
@@ -30,6 +32,8 @@ type Job = {
   entries?: string[] | null;
   sources?: string[];        // import jobs: entries whose source files were loaded
   kept_private?: string[];   // import jobs: public in the bundle, private here
+  // import jobs: rows of entries the bundle's registry does not list, per entry
+  left_out?: Record<string, number>;
 };
 
 const SOURCES_LABEL: Record<string, string> = {
@@ -37,6 +41,28 @@ const SOURCES_LABEL: Record<string, string> = {
   other: "source files of another commit", unverified: "source files, commit not verified",
   unfinished: "graph not complete: if no job is running, reindex or import again",
 };
+
+function sourcesLabel(r: Repo): string {
+  if (r.sources === "shared") {
+    return `same folder on the server as ${r.shares_folder_with}: its source files are not used. Delete one of the two entries`;
+  }
+  return SOURCES_LABEL[r.sources ?? ""];
+}
+
+function leftOutLabel(leftOut?: Record<string, number>): string {
+  const parts = Object.entries(leftOut ?? {}).map(([k, n]) => `${n} ${n === 1 ? "row" : "rows"} of ${k || "(no entry)"}`);
+  return parts.length ? `left out, not in the registry of the bundle: ${parts.join(", ")}` : "";
+}
+
+function importResult(j: Job): string {
+  return "ok · " + [
+    ...Object.entries(j.streams ?? {}).map(([s, n]) => `${s} ${n}`),
+    j.entries ? j.entries.join(", ") : "",
+    j.sources?.length ? `source files: ${j.sources.join(", ")}` : "",
+    j.kept_private?.length ? `still private here: ${j.kept_private.join(", ")}` : "",
+    leftOutLabel(j.left_out),
+  ].filter(Boolean).join(" · ");
+}
 
 // One ingest run from the persistent log (#15): UI, CLI and kubectl runs alike.
 type Run = {
@@ -55,6 +81,16 @@ function durationLabel(s: number | null): string {
 const EMPTY_FORM = { name: "", github: "", ref: "", path: "", visibility: "internal",
   extraction: "code-only", description: "" };
 
+// The server's own words when it sent some ({"detail": "..."}), else the raw answer.
+async function reason(resp: Response): Promise<string> {
+  const text = await resp.text();
+  try {
+    const { detail } = JSON.parse(text);
+    if (typeof detail === "string") return detail;
+  } catch { /* not JSON */ }
+  return `${resp.status}: ${text}`;
+}
+
 async function api(path: string, body?: unknown) {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -65,7 +101,7 @@ async function api(path: string, body?: unknown) {
   });
   if (!resp.ok) {
     if (resp.status === 401) throw new Error("Unauthorized — please sign in again");
-    throw new Error(`${resp.status}: ${await resp.text()}`);
+    throw new Error(await reason(resp));
   }
   return resp.json();
 }
@@ -171,6 +207,8 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importReplace, setImportReplace] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
+  // Set once the archive is uploaded: the dialog then shows how the job goes.
+  const [importJob, setImportJob] = useState<string | null>(null);
   // Entry scope for import (#104): the bundle's manifest is read client-side
   // from the chosen archive; "selected" is only offered when it lists entries.
   const [importManifest, setImportManifest] = useState<BundleManifest | null>(null);
@@ -192,7 +230,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   function closeAdd() { setAddOpen(false); setError(""); }
   function openImport() {
     setImportFile(null); setImportReplace(false); setImportManifest(null); setImportPeek("idle");
-    setImportScope("all"); setImportSel(new Set()); setError(""); setImportOpen(true);
+    setImportScope("all"); setImportSel(new Set()); setImportJob(null); setError(""); setImportOpen(true);
   }
   function closeImport() { if (importBusy) return; setImportOpen(false); setError(""); }
   function openExport() {
@@ -236,6 +274,8 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
   }
 
   const bundleEntries: string[] = importPeek === "ok" ? (importManifest?.entries ?? []) : [];
+  const onlyHere = repos.map((r) => r.entry_key).filter((k) => !bundleEntries.includes(k));
+  const importing = importJob ? jobs.find((j) => j.id === importJob) : undefined;
   const bundleSources = Object.entries(importManifest?.sources?.entries ?? {})
     .filter(([k]) => importScope === "all" || importSel.has(k));
 
@@ -270,7 +310,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
         params.append("include_sources", "false");
       }
       const resp = await apiFetch("/api/corpus/export?" + params);
-      if (!resp.ok) throw new Error(`${resp.status}: ${await resp.text()}`);
+      if (!resp.ok) throw new Error(await reason(resp));
       const url = URL.createObjectURL(await resp.blob());
       const a = document.createElement("a");
       a.href = url;
@@ -300,8 +340,8 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
         for (const k of importSel) body.append("entries", k);
       }
       const resp = await apiFetch("/api/corpus/import", { method: "POST", body });
-      if (!resp.ok) throw new Error(`${resp.status}: ${await resp.text()}`);
-      setImportOpen(false);
+      if (!resp.ok) throw new Error(await reason(resp));
+      setImportJob((await resp.json()).job_id);
       await refresh();
     } catch (e) {
       setError(String(e));
@@ -328,6 +368,14 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
     const t = setInterval(refresh, 5000);
     return () => clearInterval(t);
   }, []);
+
+  // The dialog waits for the result: ask more often than the page does.
+  const waiting = importOpen && !!importJob && importing?.status !== "ok" && importing?.status !== "failed";
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setInterval(refresh, 1000);
+    return () => clearInterval(t);
+  }, [waiting]);
 
   const activeJob = (key: string) =>
     jobs.find((j) => j.entry_key === key && (j.status === "queued" || j.status === "running"));
@@ -419,9 +467,9 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                   </td>
                   <td className="tk-corpus-source">
                     {r.github ? `${r.github}@${r.ref}` : r.path}
-                    {r.sources && r.node_count > 0 && (
+                    {r.sources && (r.node_count > 0 || r.sources === "shared") && (
                       <div className={"tk-corpus-mode-sub" + (r.sources === "ok" ? "" : " tk-corpus-sources-warn")}>
-                        {SOURCES_LABEL[r.sources]}
+                        {sourcesLabel(r)}
                       </div>
                     )}
                   </td>
@@ -471,7 +519,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                       >
                         Reindex
                       </button>
-                      {r.github && r.node_count > 0 && r.sources !== "ok" && (
+                      {r.github && r.node_count > 0 && r.sources !== "ok" && r.sources !== "shared" && (
                         <button
                           type="button"
                           className="tk-btn tk-btn-secondary"
@@ -569,12 +617,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                   {j.status === "ok" && j.kind === "fetch" ? (
                     <div className="tk-job-result">ok · {j.message}</div>
                   ) : j.status === "ok" ? (
-                    <div className="tk-job-result">
-                      ok · {Object.entries(j.streams ?? {}).map(([s, n]) => `${s} ${n}`).join(" · ")}
-                      {j.entries ? ` · ${j.entries.join(", ")}` : ""}
-                      {j.sources?.length ? ` · source files: ${j.sources.join(", ")}` : ""}
-                      {j.kept_private?.length ? ` · still private here: ${j.kept_private.join(", ")}` : ""}
-                    </div>
+                    <div className="tk-job-result">{importResult(j)}</div>
                   ) : (
                     <div className="tk-job-result tk-job-result-failed">failed · {j.error || "unknown error"}</div>
                   )}
@@ -710,6 +753,25 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
               <div className="tk-modal-spacer" />
               <button type="button" className="tk-modal-close" onClick={closeImport} aria-label="Close" disabled={importBusy}>✕</button>
             </div>
+            {importJob ? (
+              <div className="tk-modal-body" data-testid="import-result">
+                {importing?.status === "failed" ? (
+                  <div className="tk-manage-error">Import failed. {importing.error || "unknown error"}</div>
+                ) : importing?.status === "ok" ? (
+                  <>
+                    <div>{importResult({ ...importing, left_out: undefined })}</div>
+                    {leftOutLabel(importing.left_out) && (
+                      <div className="tk-corpus-sources-warn" data-testid="left-out">{leftOutLabel(importing.left_out)}</div>
+                    )}
+                  </>
+                ) : (
+                  <div>Importing… You can close this window; the job goes on, and the result is in the ingest history.</div>
+                )}
+                <div className="tk-modal-footer">
+                  <button type="button" className="tk-btn" onClick={closeImport}>Close</button>
+                </div>
+              </div>
+            ) : (
             <form className="tk-modal-body" onSubmit={(e) => { e.preventDefault(); importCorpus(); }}>
               <div className="tk-form-field">
                 <label htmlFor="mng-bundle">Bundle archive <span className="tk-form-required">*</span></label>
@@ -772,15 +834,19 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                 </label>
                 {importReplace && importScope === "selected" && (
                   <div className="tk-form-hint">
-                    Deletes the selected entries' current nodes, edges and registry rows before loading, so stale
-                    nodes from an earlier ingest do not linger. Other entries are untouched; ingest history is kept.
+                    Deletes the selected entries' old nodes and edges once the new ones are loaded, so stale nodes
+                    from an earlier ingest do not linger. Other entries are untouched; ingest history is kept.
                   </div>
                 )}
                 {importReplace && importScope !== "selected" && (
                   <div className="tk-form-hint tk-form-warning" role="alert">
-                    Drops and recreates every graph stream (nodes, edges, corpus entries, ingest history) before
-                    loading — anything not in the bundle is gone. Roles that reference removed entries keep
-                    dangling keys.
+                    Leaves exactly what is in the bundle: nodes, edges, corpus entries and ingest history that it
+                    does not have are deleted.
+                    {importPeek === "ok" && (onlyHere.length > 0
+                      ? <> <strong data-testid="only-here">Only here, and gone afterwards: {onlyHere.join(", ")}.</strong></>
+                      : " The bundle has every entry that is here.")}
+                    {importPeek !== "ok" && " Every entry that is not in the bundle goes away."}
+                    {" "}Roles that reference removed entries keep dangling keys.
                   </div>
                 )}
               </div>
@@ -795,6 +861,7 @@ export default function Manage({ capabilities, isAdmin }: { capabilities: string
                 </button>
               </div>
             </form>
+            )}
           </div>
         </div>
       )}

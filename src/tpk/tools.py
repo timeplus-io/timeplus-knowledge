@@ -11,7 +11,7 @@ from pathlib import Path
 
 from tpk import db
 from tpk.limits import BUDGET, ToolTimeout, run_with_deadline  # noqa: F401 (re-exported)
-from tpk.sources import has_files
+from tpk.sources import has_files, is_of_another
 
 # Per-request cap on which corpus entry keys are queryable. `None` means
 # unrestricted (admin chat, MCP server, CLI). Set/reset by the /chat
@@ -26,8 +26,12 @@ class SourceUnavailable(ValueError):
     `str()` is written for the model that called read_source; `short` for a
     person looking at the UI."""
 
-    def __init__(self, repo: str, known: str = ""):
+    def __init__(self, repo: str, known: str = "", shared: bool = False):
         self.short = f"The source files of {repo} are not on this server; only its knowledge graph is."
+        if shared:      # does not say with which: the reader may not know that one
+            self.short = (f"The source files of {repo} are not used on this server: another entry has the same "
+                          "folder, and whoever manages the corpus has to delete one of the two. "
+                          "Its knowledge graph works.")
         super().__init__(
             f"SOURCE_UNAVAILABLE: {self.short} Do not call read_source for {repo} again, with "
             "this or any other path. Work from the graph: search_entities (file names and paths "
@@ -113,6 +117,8 @@ class KnowledgeGraph:
         self._corpus_cached_at = 0.0
         self._corpus_keys: list[str] | None = None
         self._corpus_paths: dict[str, Path] = {}
+        # Entries without a folder of their own, and those folders.
+        self._shared: dict[str, Path] = {}
 
     # -- internals ---------------------------------------------------------
 
@@ -158,17 +164,22 @@ class KnowledgeGraph:
             return self._corpus_keys, self._corpus_paths
         keys: list[str] | None = None
         paths: dict[str, Path] = {}
+        shared: dict[str, Path] = {}
         try:
-            from tpk import corpus
+            from tpk import corpus, sources
 
             entries = self.corpus_entries()
             if entries:
                 keys = corpus.enabled_keys_from(entries)
                 paths = corpus.entry_paths([e for e in entries if e.enabled])
+                # Of all entries: one that is switched off has its files there too.
+                two = sources.shared_folders(entries)
+                shared = {k: p for k, p in corpus.entry_paths(entries).items() if k in two}
         except ToolTimeout:
             raise  # never cache "no filtering" because one call ran out of time
         except Exception:
             keys, paths = None, {}
+            shared = self._shared       # what is known to be shared stays so
         # Intentionally written without `self._lock`. This is a benign race
         # under the GIL: two threads refreshing concurrently at worst both
         # recompute and each write the (same-shaped) result -- a redundant
@@ -179,6 +190,7 @@ class KnowledgeGraph:
         # itself takes `self._lock` -- wrapping this whole method in
         # `self._lock` too would self-deadlock the thread that refreshes the
         # cache.
+        self._shared = shared
         self._corpus_keys, self._corpus_paths = keys, paths
         self._corpus_cached_at = now
         return keys, paths
@@ -576,7 +588,13 @@ class KnowledgeGraph:
         keys, paths = self._corpus_state()
         if keys is None:
             paths = self.repo_paths
-        return {k: has_files(p) for k, p in paths.items() if scope is None or k in scope}
+        return {k: has_files(p) and not self._is_shared(k, p)
+                for k, p in paths.items() if scope is None or k in scope}
+
+    def _is_shared(self, key: str, folder: Path) -> bool:
+        """`key` can be a static repos.toml name, which only the folder tells
+        apart from the live entries."""
+        return key in self._shared or (key not in self._corpus_paths and folder in self._shared.values())
 
     def has_any_source(self) -> bool:
         return any(self.source_status().values())
@@ -660,9 +678,13 @@ class KnowledgeGraph:
             known = sorted(set(corpus_paths) | {k for k in static_paths if k not in live_names})
             raise ValueError(f"unknown repo {repo!r}; known: {known}")
         root = corpus_paths.get(key) or static_paths[key]
+        if self._is_shared(key, root):
+            raise SourceUnavailable(key, self._known_about(key, file_path, line_start, line_end), shared=True)
         target = (Path(root) / file_path).resolve()
         if not target.is_relative_to(Path(root).resolve()):
             raise ValueError(f"path {file_path!r} escapes repo checkout")
+        if is_of_another(Path(root), target):
+            raise ValueError(f"path {file_path!r} is in the folder of another entry")
         if not target.is_file():
             if not has_files(root):
                 raise SourceUnavailable(key, self._known_about(key, file_path, line_start, line_end))

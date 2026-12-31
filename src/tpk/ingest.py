@@ -176,12 +176,32 @@ def _run_ingest(client, repo_cfg, prefix, out_root, backend, model, token_budget
 # So a reader sees the commit of the graph or that it is not certain, however
 # long a write takes to become readable, and a run that stopped halfway stays
 # "writing" until the next one is complete. An entry without a row was last
-# written by a tpk from before the stream: its ingest log says the commit.
+# written by a tpk from before the stream: its ingest log says the commit. So it
+# does when the log has a successful run that is later than the row and that the
+# row does not know: such a version has written the graph after this one.
 
 def _states(client, prefix: str = "") -> dict[str, tuple[str, str, str]]:
-    return {key: (status, commit, run_id) for key, status, commit, run_id in client.query(
-        f"SELECT entry_key, status, commit, run_id FROM {db.latest(db.qualified('kg_graph_state', prefix))}"
-    ).result_rows}
+    return {key: tuple(row[:3]) for key, row in _state_rows(client, prefix).items()}
+
+
+def _state_rows(client, prefix: str = "") -> dict[str, tuple]:
+    # `_tp_time` is set by the server, as in the log, so the two can be compared.
+    return {key: rest for key, *rest in client.query(
+        "SELECT entry_key, status, commit, run_id, _tp_time"
+        f" FROM {db.latest(db.qualified('kg_graph_state', prefix))}").result_rows}
+
+
+def _current(client, prefix: str = "") -> tuple[dict[str, dict], dict[str, tuple[str, str]]]:
+    """(last successful runs, {entry key: (status, commit)} without the rows a
+    later run has overtaken). The log is read first: a run of this version is
+    in the state before it is in the log."""
+    runs = graph_runs(client, prefix)
+    states = {}
+    for key, (status, commit, run_id, at) in _state_rows(client, prefix).items():
+        run = runs.get(key)
+        if run is None or run["run_id"] == run_id or run["at"] <= at:
+            states[key] = (status, commit)
+    return runs, states
 
 
 def _put_states(client, prefix: str, status: str, commits: dict[str, str | None], run_id: str) -> None:
@@ -222,15 +242,16 @@ def forget_state(client, prefix: str, keys) -> None:
 
 def graph_commits(client, prefix: str = "") -> dict[str, str]:
     """{entry key: commit of its graph}, only where that is certain."""
-    out = {k: r["commit"] for k, r in graph_runs(client, prefix).items()}
-    for key, (status, commit, _) in _states(client, prefix).items():
+    runs, states = _current(client, prefix)
+    out = {k: r["commit"] for k, r in runs.items()}
+    for key, (status, commit) in states.items():
         out[key] = parse_commit(commit) if status == "ok" else None
     return {k: c for k, c in out.items() if c}
 
 
 def unfinished(client, prefix: str = "") -> set[str]:
     """Entries whose graph is being written, or was left half-written."""
-    return {k for k, (status, _, _) in _states(client, prefix).items() if status != "ok"}
+    return {k for k, (status, _) in _current(client, prefix)[1].items() if status != "ok"}
 
 
 def fetch_entry_sources(client, cfg: RepoConfig, prefix: str = "", wait: float = 20.0) -> sources.FetchResult:

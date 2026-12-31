@@ -220,29 +220,100 @@ def source_state(cfg: RepoConfig, graph_commit: str | None) -> str:
     return "ok" if on_disk == graph_commit else "other"
 
 
-def _same_folder(a: Path, b: Path) -> bool:
-    if a == b:
-        return True
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
+def _places(folder: Path) -> tuple[set, set]:
+    """(names of this folder, those plus the names of every folder above it).
+    A name is the path or the number the file system gives it, so that two
+    spellings of one folder are found too."""
+    def names(p: Path) -> set:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return {str(p)}
+        return {str(p), (st.st_dev, st.st_ino)}
+    folder = folder.resolve()
+    own = names(folder)
+    return own, own.union(*(names(p) for p in folder.parents))
 
 
 def _overlap(a: Path, b: Path) -> bool:
-    a, b = a.resolve(), b.resolve()
-    return any(_same_folder(a, p) for p in (b, *b.parents)) or \
-        any(_same_folder(b, p) for p in (a, *a.parents))
+    (a_own, a_all), (b_own, b_all) = _places(a), _places(b)
+    return bool(a_own & b_all or b_own & a_all)
+
+
+def is_of_another(root: Path, target: Path) -> bool:
+    """`target`, a path under `root`, is in the checkout cache, but not in the
+    folder that `root` is, or is in: a local folder can have the cache inside."""
+    cache = _places(checkout_root())[0]
+    chain = [target, *target.parents]
+    at = next((i for i, p in enumerate(chain) if _places(p)[0] & cache), None)
+    if at is None:
+        return False
+    entry_folder = chain[at - 2] if at >= 2 else target     # <cache>/<name>/<ref>
+    return not _places(entry_folder)[0] & _places(root)[1]
+
+
+def is_managed(cfg: RepoConfig) -> bool:
+    """Its folder is one tpk gives out, not a local one somebody named."""
+    return resolved_repo_path(cfg) == managed_repo_path(cfg)
+
+
+def _folder_users(entries) -> list[tuple[str, bool, set, set]]:
+    return [(entry_key(e), is_managed(e), *_places(resolved_repo_path(e))) for e in entries]
+
+
+def _share(a, b) -> bool:
+    """THE rule for "two entries, one folder": the folder tpk gives to one of
+    them is also that of the other, or holds it. `a/b` and `a_b` are different
+    refs and one folder name. Two entries that both name a local folder do not
+    count: that folder is the source of each, and nothing in it is mixed up."""
+    (key, managed, own, above), (key2, managed2, own2, above2) = a, b
+    return key != key2 and bool(managed and own & above2 or managed2 and own2 & above)
 
 
 def shares_folder_with(cfg: RepoConfig, entries) -> str | None:
-    """Another entry kept in the same folder: `a/b` and `a_b` are different
-    refs and one folder name. Its readers would get this entry's files."""
+    """Another entry that uses the folder of `cfg`."""
+    [mine] = _folder_users([cfg])
+    return next((other[0] for other in _folder_users(entries) if _share(mine, other)), None)
+
+
+def shared_folders(entries) -> dict[str, str]:
+    """{entry key: the other entry in its folder}, for the entries of a
+    registry that have no folder of their own. No files are read for them. A
+    local folder changes nothing in the folder of the other, so then only the
+    local one is in here."""
+    users = _folder_users(entries)
+    out: dict[str, str] = {}
+    for i, a in enumerate(users):
+        for b in users[i + 1:]:
+            if _share(a, b):
+                if b[1] or not a[1]:
+                    out.setdefault(a[0], b[0])
+                if a[1] or not b[1]:
+                    out.setdefault(b[0], a[0])
+    return out
+
+
+def drop_unknown_files(cfg: RepoConfig, commit: str | None, shared: bool = False) -> bool:
+    """For an entry that gets a folder: remove files that are there already and
+    can be of another entry. That is so when another entry has used the folder
+    up to now (`shared`), or when the ref does not tell: `a/b` and `a_b` have
+    one folder name. Files at the commit of this entry's graph stay, whoever
+    put them there. Call under `folder_lock`."""
     folder = managed_repo_path(cfg)
-    for other in entries:
-        if entry_key(other) != entry_key(cfg) and _same_folder(folder, resolved_repo_path(other)):
-            return entry_key(other)
-    return None
+    if not (shared or "/" in cfg.ref or "_" in cfg.ref) or not folder.exists():
+        return False
+    if commit and folder_commit(folder) == commit:
+        return False
+    remove_folder(folder)
+    return True
+
+
+def remove_folder(folder: Path) -> None:
+    """Out of sight in one step, then away."""
+    old = _sibling(folder, "old")
+    os.rename(folder, old)
+    _marker_path(folder).unlink(missing_ok=True)
+    old.unlink() if old.is_symlink() else shutil.rmtree(old, ignore_errors=True)
 
 
 @contextmanager
@@ -375,7 +446,7 @@ def _same_files(cfg: RepoConfig, plan: SourcePlan, other: RepoConfig,
     return "", ""
 
 
-def _plan_one(cfg: RepoConfig, all_entries, commits: dict[str, str]) -> SourcePlan:
+def _plan_one(cfg: RepoConfig, all_entries, commits: dict[str, str], shared: dict[str, str]) -> SourcePlan:
     key = entry_key(cfg)
     commit = commits.get(key)
 
@@ -391,6 +462,8 @@ def _plan_one(cfg: RepoConfig, all_entries, commits: dict[str, str]) -> SourcePl
             return no(f"{entry_key(other)} has the same source and is not public")
         if _overlap(folder, resolved_repo_path(other)):
             return no(f"its folder overlaps with {entry_key(other)}, which is not public")
+    if key in shared:
+        return no(f"it has the same folder on this server as {shared[key]}")
     if not has_files(folder):
         return no("its source files are not on this server")
     if commit is None:
@@ -427,7 +500,8 @@ def plan_export(entries, commits: dict[str, str], selected=None) -> list[SourceP
     `entries` is always the WHOLE registry: an entry outside the selection can
     still be the private owner of a folder."""
     wanted = None if selected is None else set(selected)
-    return [_plan_one(e, entries, commits) for e in entries
+    shared = shared_folders(entries)
+    return [_plan_one(e, entries, commits, shared) for e in entries
             if wanted is None or entry_key(e) in wanted]
 
 
