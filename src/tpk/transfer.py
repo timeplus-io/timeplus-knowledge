@@ -487,6 +487,8 @@ def import_bundle(client, in_dir, prefix: str = "", replace: bool = False,
     if failed:
         raise SourcesError("the graph was loaded, but source files could not be put in place: "
                            + "; ".join(failed))
+    _wait_runs(client, prefix, {entry_key(c): bundle_runs[entry_key(c)]["commit"]
+                                for c in registry if entry_key(c) in bundle_runs})
     # Report what was actually copied, not the bundle's totals: a job or CLI
     # run that loaded one entry of a ten-entry bundle should say so.
     out = dict(manifest, loaded_sources=done, kept_private=kept_private)
@@ -535,6 +537,19 @@ def _record_loaded_runs(client, prefix: str, registry, bundle_runs: dict, before
                           [[key, f"import-{uuid.uuid4().hex[:8]}", new["nodes"], new["edges"],
                             new["git_sha"], "ok"]],
                           column_names=["repo", "run_id", "nodes", "edges", "git_sha", "status"])
+
+
+def _wait_runs(client, prefix: str, want: dict, timeout: float = 30.0) -> None:
+    """Block until the ingest log shows the loaded commits. A log row can be read
+    only a moment after it was written; until then "Fetch sources" would not know
+    the commit and take the tip of the ref. Not an error when it takes longer:
+    the graph is loaded, and a fetch without a commit says so."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        runs = ingest.graph_runs(client, prefix)
+        if all(key in runs and runs[key]["commit"] == commit for key, commit in want.items()):
+            return
+        time.sleep(0.2)
 
 
 def _load_streams(client, src: Path, manifest: dict, prefix: str, replace: bool) -> None:

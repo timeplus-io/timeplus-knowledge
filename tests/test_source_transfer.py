@@ -261,6 +261,24 @@ def test_import_then_fetch_without_a_restart(w):
     assert list(m["sources"]["entries"]) == ["docs@v1"] and _holds(again, MARK) == []
 
 
+def test_import_returns_only_when_the_loaded_commits_can_be_read(w, monkeypatch):
+    """The log is readable a moment after the write. A fetch started right after
+    the import must still get the commit of the graph, not the tip of the ref."""
+    out, _ = w.export()
+    real, late = ingest.graph_runs, []
+
+    def lagging(client, prefix=""):
+        runs = real(client, prefix)
+        # the first reads after the load do not see the public entry yet
+        if prefix == w.new_prefix and runs and len(late) < 3:
+            late.append(1)
+            runs.pop("docs@v1", None)
+        return runs
+    monkeypatch.setattr(ingest, "graph_runs", lagging)
+    w.imported(out)
+    assert len(late) == 3 and ingest.graph_commits(w.client, w.new_prefix) == w.shas
+
+
 def test_role_scope_and_toggle_apply_to_imported_sources(w):
     out, _ = w.export()
     w.imported(out)
