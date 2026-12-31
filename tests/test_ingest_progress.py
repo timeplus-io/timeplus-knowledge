@@ -23,7 +23,8 @@ def test_ingest_repo_reports_phase_sequence(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(ingest_mod, "run_graphify", fake_run_graphify)
     monkeypatch.setattr(ingest_mod, "parse_graph_json", lambda *a, **k: (nodes, edges))
     monkeypatch.setattr(ingest_mod, "upsert_graph", lambda *a, **k: None)
-    monkeypatch.setattr(ingest_mod, "_log", lambda *a, **k: None)
+    for name in ("_log", "mark_writing", "mark_ok"):
+        monkeypatch.setattr(ingest_mod, name, lambda *a, **k: None)
     monkeypatch.setattr(ingest_mod, "_git_sha", lambda *a, **k: "sha")
 
     events: list[IngestProgress] = []
@@ -49,7 +50,8 @@ def test_ingest_repo_no_progress_callback_is_noop(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(ingest_mod, "run_graphify", lambda *a, **k: tmp_path / "g.json")
     monkeypatch.setattr(ingest_mod, "parse_graph_json", lambda *a, **k: ([], []))
     monkeypatch.setattr(ingest_mod, "upsert_graph", lambda *a, **k: None)
-    monkeypatch.setattr(ingest_mod, "_log", lambda *a, **k: None)
+    for name in ("_log", "mark_writing", "mark_ok"):
+        monkeypatch.setattr(ingest_mod, name, lambda *a, **k: None)
     monkeypatch.setattr(ingest_mod, "_git_sha", lambda *a, **k: "sha")
     cfg = RepoConfig(name="r", path=tmp_path, ref="", visibility="internal", enabled=True)
     assert ingest_repo(object(), cfg, out_root=tmp_path / "o").status == "ok"
