@@ -290,17 +290,42 @@ def test_either_clock_shows_that_an_import_was_stopped(monkeypatch, later):
     assert run._silent() is any(later)
 
 
+@pytest.mark.parametrize("where", ["_runs", "insert"])
+def test_an_import_does_not_come_back_wherever_it_was_stopped(monkeypatch, where):
+    """In the middle of a sign of life."""
+    now, sent = [1000, 5000], []
+
+    def stopped(at):
+        now[0] += (staging.STOP_AFTER + 1) * (at == where)
+    client = SimpleNamespace(insert=lambda *a, **k: (sent.append(a), stopped("insert")))
+    monkeypatch.setattr(staging, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]))
+    monkeypatch.setattr(db, "get_client", lambda *a, **k: client)
+    run = staging.ImportRun(client, "")
+    run._readable = True
+    monkeypatch.setattr(staging, "_runs", lambda *a: (stopped("_runs"), {run._id: 1})[1])
+    beats = threading.Thread(target=run._keep_alive, daemon=True)
+    beats.start()
+    beats.join(10)
+    alive = beats.is_alive()
+    run._end.set()
+    assert not alive and len(sent) == (where == "insert")
+    with pytest.raises(SourcesError, match="interrupted for too long"):
+        run.check()
+
+
 def test_an_import_whose_record_is_gone_changes_nothing_more(w, target):  # noqa: F811
     out, _ = w.export(include_sources=False)
     real, before = transfer._checked_entries, _all(w)
 
     def gone(*a):
         [run] = staging._runs(w.client, target)
-        db.delete(w.client, f"{target}kg_imports", "import_id = %(i)s", {"i": run}, ("import_id",))
-        assert _until(lambda: not staging._runs(w.client, target))
-        time.sleep(3 * staging.BEAT)
-        assert not staging._runs(w.client, target)
-        return real(*a)
+        for _ in range(10):         # a sign of life can be under way, and brings it back
+            db.delete(w.client, f"{target}kg_imports", "import_id = %(i)s", {"i": run}, ("import_id",))
+            assert _until(lambda: not staging._runs(w.client, target))
+            time.sleep(4 * staging.BEAT + 1)
+            if not staging._runs(w.client, target):
+                return real(*a)
+        raise AssertionError("it goes on with signs of life")
     if db.db_backend() == "proton":
         pytest.skip("a row that is written before the deletion can be read comes back")
     w.mp.setattr(transfer, "_checked_entries", gone)

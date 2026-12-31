@@ -143,30 +143,31 @@ class ImportRun:
             raise
         return self
 
-    def _write(self, client) -> None:
+    def _write(self, client) -> bool:
         now = _now()                    # before, since the answer can take long
+        if self._silent(now):
+            return False                # too late: do not come back
         self._beat += 1
         client.insert(db.qualified("kg_imports", self._prefix), [[self._id, self._beat, self._started]],
                       column_names=["import_id", "beat", "started_at"])
         self._last = now
+        return True
 
-    def _silent(self) -> bool:
+    def _silent(self, now=None) -> bool:
         """Has there been no sign of life for so long that somebody may have
         taken this import for dead?"""
-        return max(b - a for a, b in zip(self._last, _now())) > STOP_AFTER
+        return max(b - a for a, b in zip(self._last, now or _now())) > STOP_AFTER
 
     def _keep_alive(self) -> None:
         client = None
         while not self._end.wait(BEAT):
             try:
-                if self._silent():
-                    return              # too late: do not come back
                 # Its own connection: the other one waits for long statements.
                 client = client or db.get_client(Settings.from_env(), read_timeout=STOP_AFTER)
                 if self._readable and self._id not in _runs(client, self._prefix):
                     return
-                if not self._end.is_set():
-                    self._write(client)
+                if self._end.is_set() or not self._write(client):
+                    return
             except Exception as exc:  # noqa: BLE001
                 logger.warning("import: no sign of life written: %s", str(exc).splitlines()[0] if str(exc) else exc)
                 client = None
