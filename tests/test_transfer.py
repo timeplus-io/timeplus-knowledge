@@ -316,7 +316,13 @@ def test_ingest_log_order_survives_import(tp, tmp_path):
     _wait_count(client, prefix, "kg_ingest_log", 2)
     assert ingest_mod.latest_status(client, prefix=prefix)["demo@v1"][1] == "ok"
 
-    manifest = transfer.export_bundle(client, tmp_path / "b", prefix=prefix, streams=["kg_ingest_log"])
+    # The entry and its graph: a log alone is not loaded.
+    corpus.upsert_entry(client, RepoConfig(name="demo", ref="v1", github="org/demo"), prefix=prefix)
+    client.insert(f"{prefix}kg_nodes", node_rows(
+        [Node("n0", "demo@v1", "function", "f", "f", "src/x.cpp", 1, 2, "", "c0", "public")],
+        datetime.now(timezone.utc)), column_names=NODE_COLUMNS)
+    _wait_count(client, prefix, "kg_nodes", 1)
+    manifest = transfer.export_bundle(client, tmp_path / "b", prefix=prefix)
     assert "_tp_time" in manifest["streams"]["kg_ingest_log"]["columns"]
 
     transfer.import_bundle(client, tmp_path / "b", prefix=prefix, replace=True)

@@ -254,6 +254,7 @@ class JobManager:
                 rec["edges"] = streams.get("kg_edges", 0)
                 rec["sources"] = manifest["loaded_sources"]
                 rec["kept_private"] = manifest["kept_private"]
+                rec["left_out"] = manifest["left_out"]
                 rec["status"] = "ok"
         finally:
             shutil.rmtree(bundle_dir, ignore_errors=True)
@@ -427,6 +428,7 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
         last = ingest_mod.latest_status(client, prefix=prefix)
         commits = ingest_mod.graph_commits(client, prefix)
         unfinished = ingest_mod.unfinished(client, prefix)
+        shared = sources.shared_folders(entries)
         out = []
         for e in entries:
             key = entry_key(e)
@@ -440,16 +442,22 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
                 "last_status": status, "last_sha": sha,
                 "last_time": str(t) if t else None,
                 # missing | ok | other | unverified (#108), or unfinished: the
-                # graph is being written, or a run stopped halfway
-                "sources": "unfinished" if key in unfinished
+                # graph is being written, or a run stopped halfway; or shared:
+                # another entry has the same folder, so no files are read; or
+                # foreign: files that are not known to be of this entry, not read
+                "sources": "shared" if key in shared else "unfinished" if key in unfinished
                 else sources.source_state(e, commits.get(key)),
+                "shares_folder_with": shared.get(key),
             })
         return out
 
     @router.post("/repos")
     def add_repo(body: AddRepo, actor: User = Depends(auth.require_cap(auth_mod.CAP_CORPUS_MANAGE))):
         cfg = _validate(body)
-        corpus.upsert_entry(_client(), cfg, prefix=prefix)
+        try:
+            corpus.add_entry(_client(), cfg, prefix=prefix)
+        except sources.SourcesError as exc:
+            raise HTTPException(409, str(exc))
         job_id = jobs.submit(cfg) if body.ingest else None
         return {"entry_key": entry_key(cfg), "job_id": job_id}
 
@@ -461,8 +469,11 @@ def create_api_router(prefix: str = "", auth=None) -> APIRouter:
 
     @router.post("/repos/delete")
     def delete_repo(body: DeleteRepo, actor: User = Depends(auth.require_cap(auth_mod.CAP_CORPUS_MANAGE))):
-        if not corpus.delete_entry(_client(), body.name, body.ref, prefix=prefix,
-                                   purge=body.purge):
+        try:
+            found = corpus.delete_entry(_client(), body.name, body.ref, prefix=prefix, purge=body.purge)
+        except sources.SourcesError as exc:
+            raise HTTPException(409, str(exc))
+        if not found:
             raise HTTPException(404, "no such corpus entry")
         return {"ok": True}
 

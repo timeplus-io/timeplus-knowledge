@@ -117,15 +117,18 @@ def fetch_github_repo(cfg: RepoConfig) -> Path:
     # `--upload-pack=...`). CLI/repos.toml callers go through this too.
     if cfg.ref.startswith("-"):
         raise ValueError(f"invalid ref {cfg.ref!r}: must not start with '-'")
+    from tpk.sources import install, is_own, record_checkout
+
     dest = resolved_repo_path(cfg)
-    if (dest / ".git").is_dir():
+    if (dest / ".git").is_dir() and is_own(cfg):
         # `--` stops git from parsing `cfg.ref` as an option even if the
         # leading-'-' guard above were ever bypassed (e.g. a future caller).
-        # The entry may have been pointed at another repository since the clone.
+        # The same repository, maybe by another form of its URL.
         _git(["remote", "set-url", "origin", clone_url(cfg.github)], cwd=dest)
         _no_filters(dest)
         _git(["fetch", "--depth", "1", "origin", "--", cfg.ref], cwd=dest)
         _git(["reset", "--hard", "FETCH_HEAD"], cwd=dest)
+        record_checkout(cfg, dest)
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -134,14 +137,13 @@ def fetch_github_repo(cfg: RepoConfig) -> Path:
               clone_url(cfg.github), str(into)])
         _no_filters(into)
         _git(["reset", "-q", "--hard"], cwd=into)
+        record_checkout(cfg, into)
 
     if not dest.is_dir() or not any(dest.iterdir()):
         clone(dest)
         return dest
-    # Plain files from an imported bundle (#108): git does not clone into a
-    # folder with content, so clone beside it and swap.
-    from tpk.sources import install
-
+    # Files from an imported bundle (#108), or a checkout that is not known to be
+    # of this entry: clone beside it and swap, so nothing of it is left.
     new = dest.with_name(f"{dest.name}@new-{uuid.uuid4().hex[:8]}")
     try:
         clone(new)

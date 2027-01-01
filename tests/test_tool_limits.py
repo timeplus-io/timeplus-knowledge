@@ -79,6 +79,7 @@ def test_a_bare_name_means_the_live_entry_not_a_stale_static_path(tmp_path, monk
     monkeypatch.setenv("TPK_CHECKOUT_DIR", str(tmp_path))
     (tmp_path / "docs" / "v2").mkdir(parents=True)
     (tmp_path / "docs" / "v2" / "guide.md").write_text("the text\n")
+    (tmp_path / "docs" / "v2@source.json").write_text('{"github": "o/docs", "commit": "%s"}' % ("a" * 40))
     kg = KnowledgeGraph(FakeDb([DOCS_V2]), repo_paths={"docs": tmp_path / "docs" / "v1"})
     assert kg.read_source("docs@v2", "guide.md", 1, 5) == "the text\n"
     assert kg.read_source("docs", "guide.md", 1, 5) == "the text\n"

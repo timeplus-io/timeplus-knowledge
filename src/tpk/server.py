@@ -114,7 +114,7 @@ def _build_kg_and_repos(prefix: str = ""):
     config it needs) built up front in `create_app`, reused by both the
     lazily-built chat agent and the graph API router -- instead of each
     separately opening its own client and repeating schema/corpus setup."""
-    from tpk import corpus, db
+    from tpk import corpus, db, staging
     from tpk.config import Settings, load_repos
     from tpk.config import repo_paths as resolved_repo_paths
     from tpk.tools import KnowledgeGraph
@@ -123,11 +123,12 @@ def _build_kg_and_repos(prefix: str = ""):
     settings = Settings.from_env()
     client = db.get_client(settings)
     db.ensure_schema(client, prefix)
+    staging.tidy_up_in_background(prefix)
     corpus.seed_from_toml(client, REPOS_TOML, prefix=prefix)
     kg = KnowledgeGraph(
         db.get_bounded_client(settings),
         stream_prefix=prefix,
-        repo_paths=resolved_repo_paths(repos),
+        repo_paths=resolved_repo_paths(repos), repos=repos,
     )
     return kg, repos
 

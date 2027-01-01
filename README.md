@@ -550,11 +550,11 @@ serialization (the engine encodes/decodes; no extra dependency):
     tpk export --out dump/ --format Native   # ClickHouse Native instead of Parquet
 
     tpk import corpus-dump/               # load into this environment (upsert)
-    tpk import corpus-dump/ --replace     # reset the target streams first (drop stale rows)
+    tpk import corpus-dump/ --replace     # leave exactly what is in the bundle (stale rows go)
 
     tpk export --out one/ -e proton@v1.6.0 -e docs@main   # only these entries (#104)
     tpk import corpus-dump/ -e docs@main                  # only this entry out of a bundle
-    tpk import corpus-dump/ -e docs@main --replace        # ...purging its existing rows first
+    tpk import corpus-dump/ -e docs@main --replace        # ...without its old rows that are not in the bundle
 
     tpk export --out dump/ --no-sources                   # without the public entries' source files
     tpk fetch-sources -e proton@v1.6.0                    # after an import: get an entry's files
@@ -574,22 +574,55 @@ are mutable and primary-keyed, so a plain `import` is an idempotent **upsert**
 append-only (no key), so a repeated plain `import` **appends** its provenance
 rows (harmless for `tpk status`, which takes the latest run per repo, but not
 deduped). Use `--replace` when the target has stale rows not in the bundle
-(e.g. repos you've since dropped) or to reset the ingest log; it drops and
-recreates each bundled stream — one at a time, immediately before reloading
-it — before loading. A bundle whose columns don't
+(e.g. repos you've since dropped) or to reset the ingest log: afterwards the
+target has exactly the entries, nodes, edges and log rows of the bundle. The
+command and the **Import corpus** dialog name the entries that are only here,
+and so go away, before the import starts. A bundle whose columns don't
 all exist in the target deployment is rejected up front (schema drift between
 versions), before anything is written. Bundle files stream to/from disk, so a
 300k-node graph never lands wholly in memory.
 
+**Every import loads the whole bundle into throwaway streams first** and checks
+it there. A file that is damaged, or has more or fewer rows than the manifest
+says, ends the import with nothing changed; the message says so, and that a new
+export helps. (A bundle of 0.0.9 has other numbers when an entry was indexed
+during the export.) Only then are the rows copied, inside the engine; with
+`--replace` the old rows go after the new ones are in, so no moment is without a
+graph. If the import ends during the copying (the engine fails, Ctrl-C, a killed
+process), new and old rows can be there together and the entries are marked "graph
+not complete": run the same import again. The ingest log is the last stream to be
+made anew, so a failure exactly there can cost the run history, not the graph.
+
+**One import at a time.** While an import runs, a second one into the same streams
+is refused, also from another process or host; of two that start at the same
+moment, both can be refused. Nothing is changed then: start it again. An import
+that was killed does not block for long. It is recorded in `kg_imports` with a
+count that goes up every few seconds; when that has stood still for 35 seconds,
+the next import, or the server when it starts, removes the record and the
+throwaway streams (`<prefix>imp_<id>_kg_…`) and goes on. Versions before this one
+do not record their imports. Do not run one of them at the same time. Streams they
+left behind (`<prefix>imp<id>_kg_…`, without the `_` before the id) are not removed,
+since such an import could be running: the server names them in its log when it
+starts, and `DROP STREAM` removes them. An ingest from the command line is not
+an import, and nothing stops the two from running side by side: do not index an
+entry while you import it.
+
+**An import loads only the entries that the bundle's registry (`kg_repos`)
+lists.** Rows of any other entry are left out; the command, the dialog and the job
+say how many, and of which entry. If such an entry exists in the target, the
+import is refused before the first change instead (`--entry` still loads the
+others, and a whole `--replace` leaves the rows out). So is an import that would
+write over a node or an edge of another entry in the target. An export holds only rows
+of registered entries.
+
 `--entry KEY` / `-e KEY` (repeatable, #104) limits either direction to the
 named corpus entries (`name@ref`, or bare `name` for a local-path entry).
 The manifest always lists the entries a bundle holds (`entries`) and whether
-it was filtered (`partial`). A partial import stages the bundle in throwaway
-streams and copies only the matching rows, so the target's other entries are
-never touched; with `--entry`, `--replace` purges just those entries'
-registry row, nodes and edges before loading (the append-only ingest log keeps
-its history). Unknown keys are rejected before anything is written, on both
-sides.
+it was filtered (`partial`). A partial import copies only the matching rows, so the
+target's other entries are never touched; with `--entry`, `--replace` deletes
+just those entries' nodes and edges that the bundle does not have (the
+append-only ingest log keeps its history). Unknown keys are rejected before
+anything is written, on both sides.
 
 #### Source files in a bundle (#108)
 
@@ -631,9 +664,9 @@ cannot be checked is that the files are really those of the commit the bundle
 names: import only bundles from someone you trust. A bundle cannot name a folder on the
 server: a local-path entry gets its own folder in the checkout cache, unless this
 deployment already uses that path for that entry. It cannot make an entry
-public that is private here; delete the entry first to change that. And two
-entries cannot use one folder: `rel@a/b` and `rel@a_b` have the same folder name,
-so an import with the second of them is refused.
+public that is private here; delete the entry first to change that. And it cannot
+bring an entry that would use the folder of another one
+(see [below](#one-folder-per-entry)).
 
 An import that stops halfway leaves its entries marked "graph not complete" in
 the Manage tab, and so does an ingest. They cannot be exported, and their files
@@ -674,6 +707,42 @@ The files are in `$TPK_CHECKOUT_DIR/<name>/<ref>` (any `/` in `<ref>` becomes
 volume the server can write to. Every role with `source:view` that covers the
 entry can then read them, as on the instance that ran the ingest. An MCP client
 may need to reconnect to see the tool.
+
+A run counts as the latest when it is the last one that was written, also after a
+run of a server whose clock was ahead.
+
+When a `tpk` from before the state of a graph was recorded (0.0.9 and older) has
+indexed an entry since, its run in the ingest log is newer than the recorded
+state. The commit of that run then counts, for a fetch and for an export.
+
+#### One folder per entry
+
+Each entry has its own folder. `rel@a/b` and `rel@a_b` have the same folder name,
+so the second of them is refused, wherever it comes from: the Manage tab, the API,
+an import, or `repos.toml` (there it is skipped with a warning in the server log,
+and the server starts). The same goes for a local path: each entry needs its own
+folder. Two entries with a local path of their own choice may use the same one.
+
+Every checkout and every set of files from a bundle records its entry, repository
+and commit (`.git/tpk-source.json`, or `<folder>@source.json` beside plain files).
+Only files that are known to be of the entry are used; for checkouts of older
+versions their repository and commit tell. Otherwise the Manage table says "source
+files not used", and **Fetch sources** or **Reindex** gets the right ones. Files
+that were copied into the folder of a GitHub entry by hand are such a case, and
+adding or importing the entry removes them.
+
+After an update from 0.0.9 or older, look for that text in the Manage table. It can
+stand at entries whose ref has a `/` or `_` and whose last ingest failed after its
+fetch, or that were never indexed, and at checkouts with a mirror as `origin`, git
+worktrees and files copied by hand. Use **Fetch sources**, or **Reindex** where that
+is refused. The first reindex of a ref with a `/` or `_` clones the repository anew,
+so for a private one `GITHUB_TOKEN` must be valid then.
+
+A deployment that already has two such entries starts as before, but reads the
+source files of neither: the Manage table says "same folder on the server as …",
+`read_source` answers `SOURCE_UNAVAILABLE`, and an export has the graph of both
+without their files. Delete one of the two, then use **Fetch sources** or **Reindex**
+on the other.
 
 Streams under `TPK_STREAM_PREFIX` are exported/imported when that env var is
 set, matching the rest of the CLI.

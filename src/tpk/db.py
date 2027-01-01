@@ -20,6 +20,7 @@ sites elsewhere stay backend-agnostic. Plain inserts are identical on both
 
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 
 import timeplus_connect
 from timeplus_connect.driver.exceptions import DatabaseError, OperationalError
@@ -63,6 +64,30 @@ def latest(stream: str) -> str:
     if db_backend() == "proton":
         return f"(SELECT * FROM table({stream}) WHERE deleted = 0)"
     return f"table({stream})"
+
+
+def moment(at: datetime) -> tuple[datetime, str]:
+    """`at` as a datetime64(3) column stores it, and as SQL that is equal to
+    the stored value. (The driver writes a datetime parameter without its
+    milliseconds.)"""
+    at = at.astimezone(timezone.utc)
+    at = at.replace(microsecond=at.microsecond // 1000 * 1000)
+    return at, f"to_datetime64('{at:%Y-%m-%d %H:%M:%S}.{at.microsecond // 1000:03d}', 3, 'UTC')"
+
+
+def next_moment(client, prefix: str = "", at: datetime | None = None, repos=None) -> tuple[datetime, str]:
+    """The time for the rows of a new run, as `moment` gives it: `at` (now), or
+    later if rows of the graph (of `repos`) here have a later one, because they
+    were written with the clock ahead. So older rows are always those before it."""
+    where = "" if repos is None else " WHERE has(%(r)s, repo)"
+    params = {} if repos is None else {"r": sorted(repos)}
+    at, sql = moment(at or datetime.now(timezone.utc))
+    for stream in ("kg_nodes", "kg_edges"):
+        [(rows, last)] = client.query(f"SELECT count(), max(updated_at) FROM {latest(qualified(stream, prefix))}{where}",
+                                      parameters=params).result_rows
+        if rows and (last := last.replace(tzinfo=timezone.utc)) >= at:
+            at, sql = moment(last + timedelta(milliseconds=1))
+    return at, sql
 
 
 def delete(client, stream: str, where: str, parameters: dict, pk: tuple[str, ...]) -> None:
@@ -234,6 +259,10 @@ def ensure_schema(client, prefix: str = "") -> None:
         "entry_key string", "status string", "commit string", "run_id string",
         "updated_at datetime64(3, 'UTC')",
     ], pk="entry_key"))
+    # Imports that are running, or were killed (staging.ImportRun).
+    client.command(_keyed_stream(prefix, "kg_imports", [
+        "import_id string", "beat uint64", "started_at datetime64(3, 'UTC')",
+    ], pk="import_id"))
     client.command(_keyed_stream(prefix, "kg_users", [
         "username string", "password_hash string", "role string",
         "must_change_password bool", "disabled bool",
@@ -319,7 +348,7 @@ def drop_schema(client, prefix: str) -> None:
         raise ValueError("refusing to drop unprefixed (production) streams")
     for name in (
         "kg_nodes", "kg_edges", "kg_ingest_log", "kg_repos", "kg_graph_state",
-        "kg_users", "kg_roles", "kg_sessions", "kg_api_tokens",
+        "kg_imports", "kg_users", "kg_roles", "kg_sessions", "kg_api_tokens",
         "kg_api_token_usage", "chat_audit_log", "chat_usage",
     ):
         client.command(f"DROP STREAM IF EXISTS {qualified(name, prefix)}")
